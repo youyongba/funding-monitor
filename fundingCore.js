@@ -1,0 +1,461 @@
+'use strict';
+const axios = require('axios');
+const moment = require('moment');
+const fs = require('fs');
+const path = require('path');
+const express = require('express');
+const { httpAgent, httpsAgent } = require('./lib/httpAgents');
+const { sendFeishuMsg, sendFeishuRichMsg } = require('./feishuService');
+const router = express.Router();
+const CONFIG_AUTH_TOKEN = process.env.CONFIG_AUTH_TOKEN || '';
+
+const BINANCE_TIMEOUT_MS = parseInt(process.env.BINANCE_TIMEOUT_MS, 10) || 10000;
+
+// 近 1H 瞬时费率均值铁律参数
+const RATE1H_MIN_ABS = parseFloat(process.env.RATE1H_MIN_ABS) || 0.00005; // 默认 0.5bp
+const RATE1H_MIN_SAMPLES = parseInt(process.env.RATE1H_MIN_SAMPLES, 10) || 10;
+
+// 资金费率突变告警阈值 (单位: 小数, 0.0005 = 5bp)
+const RATE_JUMP_ALERT_THRESHOLD = 0.0005;
+
+// premiumIndex 轮询周期
+const POLL_INTERVAL_MS = 90 * 1000;
+// 飞书心跳周期 (1 小时定时一次)
+const HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000;
+// 方向变化防抖: 新方向要连续 N 次才触发告警
+const DIRECTION_CHANGE_CONFIRM = 2;
+
+
+
+let state = {
+    historyData: [],      // 币安8小时已结算费率历史 (60 条)
+    realTimeHistory: [],  // 每轮轮询采样的"瞬时预测费率"快照 (60 条 ~ 90分钟)
+    rate1hHistory: [],    // 每轮轮询采样的"近 1H 均值"快照 (240 条 ~ 6小时)
+    // ⭐ premium 基差快照 (60 条 ~ 90分钟): premium = (markPrice - indexPrice) / indexPrice
+    //   反映永续相对现货的实时溢价/折价 — 这是费率公式 clamp 之前的"原始拥挤强度"信号.
+    //   瞬时预测费率因为 ±0.05% clamp + 0.01% 利率档, 几乎永远被钉死在 0.01%;
+    //   premium 没有 clamp, 才是连续反映多空拥挤的曲线 (正=永续溢价/多头拥挤, 负=折价/空头拥挤).
+    premiumHistory: [],
+    // ⭐ premium 近 1H 均值快照 (240 条 ~ 6小时): 与 rate1hHistory 同算法, 只是基于 premium 而非费率.
+    //   平滑掉 premium 的瞬时抖动, 反映"日内基差情绪曲线" (永续溢价/折价的趋势).
+    premium1hHistory: [],
+
+    lastSettledFundingRate: null, // 上一期已结算费率 (币安返回)
+    predictedFundingRate: null,   // 当前瞬时预测费率 (自算)
+    prevPredictedFundingRate: null, // 用于突变告警
+    premium: null,                // 当前瞬时 premium 基差 (自算, 未 clamp)
+
+    // 近 1H 均值情绪分析
+    rate1hDirection: 'warming_up',  // warming_up / neutral / long_crowded / short_crowded
+    rate1hSamples: 0,
+    isStrongSignal: false,          // 瞬时与 1H 均值同向
+    isReversalWarning: false,       // 瞬时与 1H 均值反向
+
+    // 方向变化防抖
+    stableDirection: 'warming_up',
+    pendingDirection: null,
+    pendingDirectionCount: 0,
+
+    // 费率均值穿 0 轴检测（只记多/空，neutral 不更新，避免抖动重复推送）
+    // null | 'LONG_CROWD' | 'SHORT_CROWD'
+    lastCrowdedSignal: null,
+
+    // 当前行情
+    currentPrice: 0,
+    indexPrice: 0,
+    interestRate: 0,
+    rate1hAvg: null,
+    premium1hAvg: null,           // premium 近 1H 均值 (与 rate1hAvg 同算法)
+    rateDailySettledSum: null,
+    rateDailyWithPredict: null
+};
+
+// ================= 工具方法 =================
+function authMiddleware(req, res, next) {
+    if (!CONFIG_AUTH_TOKEN) {
+        return res.status(503).json({ error: '服务端未设置 CONFIG_AUTH_TOKEN, 已禁用 /api/reset 接口。' });
+    }
+    const token = req.headers['x-auth-token'];
+    if (token !== CONFIG_AUTH_TOKEN) {
+        return res.status(401).json({ error: '鉴权失败: X-Auth-Token 请求头缺失或错误。' });
+    }
+    return next();
+}
+
+function fmtPctMaybe(v) {
+    return (typeof v === 'number' && Number.isFinite(v)) ? (v * 100).toFixed(4) + '%' : '--';
+}
+
+function formatDirectionLabel(direction, isStrong, isReversal, samples) {
+    if (direction === 'long_crowded') return `多头拥挤 → 可做空${isStrong ? ' 🔥' : isReversal ? ' ⚠️' : ''}`;
+    if (direction === 'short_crowded') return `空头拥挤 → 可做多${isStrong ? ' 🔥' : isReversal ? ' ⚠️' : ''}`;
+    if (direction === 'warming_up') return `暖机中 (${samples || 0}/${RATE1H_MIN_SAMPLES} 采样)`;
+    return '中性 (无明显拥挤)';
+}
+
+// ================= 近 1 小时瞬时费率均值分析 =================
+function analyze1hRate(rate1hAvg, sampleCount, predictedRate) {
+    const result = {
+        direction: 'warming_up',
+        samples: sampleCount || 0,
+        isStrong: false,
+        isReversalWarning: false
+    };
+
+    if (!sampleCount || sampleCount < RATE1H_MIN_SAMPLES) {
+        result.direction = 'warming_up';
+        return result;
+    }
+    if (typeof rate1hAvg !== 'number' || !Number.isFinite(rate1hAvg)) {
+        result.direction = 'warming_up';
+        return result;
+    }
+
+    if (Math.abs(rate1hAvg) < RATE1H_MIN_ABS) {
+        result.direction = 'neutral';
+        return result;
+    }
+
+    const sign = rate1hAvg > 0 ? 1 : -1;
+    result.direction = sign > 0 ? 'long_crowded' : 'short_crowded';
+
+    if (typeof predictedRate === 'number' && Number.isFinite(predictedRate)) {
+        const sameSign = (predictedRate > 0 && sign > 0) || (predictedRate < 0 && sign < 0);
+        if (sameSign) {
+            result.isStrong = true;
+        } else if (Math.sign(predictedRate) !== 0 && Math.sign(predictedRate) !== sign) {
+            result.isReversalWarning = true;
+        }
+    }
+
+    return result;
+}
+
+// ================= 核心盯盘逻辑 =================
+let isFetching = false;
+
+async function fetchBinanceData() {
+    if (isFetching) return;
+    isFetching = true;
+
+    try {
+        const premiumRes = await axios.get(
+            'https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT',
+            { timeout: BINANCE_TIMEOUT_MS, httpAgent, httpsAgent }
+        );
+        const d = premiumRes.data || {};
+        const price = parseFloat(d.markPrice);
+        const indexPrice = parseFloat(d.indexPrice);
+        const interestRate = parseFloat(d.interestRate);
+        const lastSettledFundingRate = parseFloat(d.lastFundingRate);
+
+        if (
+            !Number.isFinite(price) ||
+            !Number.isFinite(indexPrice) || indexPrice <= 0 ||
+            !Number.isFinite(interestRate) ||
+            !Number.isFinite(lastSettledFundingRate)
+        ) {
+            console.error('⚠️ 币安 API 返回无效数据, 跳过本轮。', d);
+            return;
+        }
+
+        // 自算瞬时预测费率
+        const premium = (price - indexPrice) / indexPrice;
+        const clamp = Math.max(-0.0005, Math.min(0.0005, interestRate - premium));
+        const predictedFundingRate = parseFloat((premium + clamp).toFixed(10));
+
+        const fundingRes = await axios.get(
+            'https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=60',
+            { timeout: BINANCE_TIMEOUT_MS, httpAgent, httpsAgent }
+        );
+        const fundingHistory = fundingRes.data;
+
+        state.historyData = fundingHistory.map(item => ({
+            time: item.fundingTime,
+            rate: parseFloat(item.fundingRate)
+        }));
+
+        // 计算 1H 均值 (基于 realTimeHistory, 不含本轮新点)
+        const oneHourAgo = Date.now() - 60 * 60 * 1000;
+        let sum1h = 0;
+        let count1h = 0;
+        state.realTimeHistory.forEach(item => {
+            if (item.time >= oneHourAgo) {
+                sum1h += item.rate;
+                count1h++;
+            }
+        });
+        // 把本轮最新点也计入, 让分析反映当下
+        const rate1hAvgInclCurrent = count1h > 0
+            ? (sum1h + predictedFundingRate) / (count1h + 1)
+            : predictedFundingRate;
+        const samplesInclCurrent = count1h + 1;
+
+        // ⭐ premium 近 1H 均值 (与上面同算法, 基于 premiumHistory + 本轮 premium)
+        let sumP1h = 0;
+        let countP1h = 0;
+        state.premiumHistory.forEach(item => {
+            if (item.time >= oneHourAgo) {
+                sumP1h += item.rate;
+                countP1h++;
+            }
+        });
+        const premium1hAvgInclCurrent = countP1h > 0
+            ? (sumP1h + premium) / (countP1h + 1)
+            : premium;
+
+        // UTC 日线已结算累计
+        const todayStart = moment.utc().startOf('day').valueOf();
+        let settledRateToday = 0;
+        fundingHistory.forEach(item => {
+            if (item.fundingTime >= todayStart) {
+                settledRateToday += parseFloat(item.fundingRate);
+            }
+        });
+        const rateDailySettledSum = parseFloat(settledRateToday.toFixed(8));
+        const rateDailyWithPredict = parseFloat((settledRateToday + predictedFundingRate).toFixed(8));
+
+        // 费率突变告警
+        if (
+            state.prevPredictedFundingRate !== null &&
+            Math.abs(predictedFundingRate - state.prevPredictedFundingRate) > RATE_JUMP_ALERT_THRESHOLD
+        ) {
+            sendFeishuMsg(
+                '🚨 预测资金费率突变警报',
+                `原预测费率: ${(state.prevPredictedFundingRate * 100).toFixed(4)}%\n现预测费率: ${(predictedFundingRate * 100).toFixed(4)}%`,
+                true
+            );
+        }
+        state.prevPredictedFundingRate = predictedFundingRate;
+
+        // 分析 1H 均值方向
+        const analysis = analyze1hRate(rate1hAvgInclCurrent, samplesInclCurrent, predictedFundingRate);
+        state.rate1hDirection = analysis.direction;
+        state.rate1hSamples = analysis.samples;
+        state.isStrongSignal = analysis.isStrong;
+        state.isReversalWarning = analysis.isReversalWarning;
+
+        // 方向变化防抖检测 + 告警
+        if (analysis.direction !== state.stableDirection) {
+            if (state.pendingDirection === analysis.direction) {
+                state.pendingDirectionCount += 1;
+            } else {
+                state.pendingDirection = analysis.direction;
+                state.pendingDirectionCount = 1;
+            }
+            if (state.pendingDirectionCount >= DIRECTION_CHANGE_CONFIRM) {
+                const fromDirection = state.stableDirection;
+                state.stableDirection = analysis.direction;
+                state.pendingDirection = null;
+                state.pendingDirectionCount = 0;
+                const trigger = fromDirection === 'warming_up' ? 'initial' : 'direction_change';
+                heartbeat(trigger, fromDirection);
+
+                // 穿 0 轴检测（资金费率均值从负转正 / 正转负）
+                detectRate1hCross(analysis.direction, rate1hAvgInclCurrent);
+            }
+        } else {
+            state.pendingDirection = null;
+            state.pendingDirectionCount = 0;
+        }
+
+        // 更新 state
+        state.lastSettledFundingRate = lastSettledFundingRate;
+        state.predictedFundingRate = predictedFundingRate;
+        state.premium = premium;
+        state.currentPrice = price;
+        state.indexPrice = indexPrice;
+        state.interestRate = interestRate;
+        state.rate1hAvg = rate1hAvgInclCurrent;
+        state.premium1hAvg = premium1hAvgInclCurrent;
+        state.rateDailySettledSum = rateDailySettledSum;
+        state.rateDailyWithPredict = rateDailyWithPredict;
+
+        const nowTs = Date.now();
+        state.realTimeHistory.push({ time: nowTs, rate: predictedFundingRate });
+        if (state.realTimeHistory.length > 60) state.realTimeHistory.shift();
+
+        // ⭐ premium 基差快照 (与瞬时费率同节奏采样, 60 条 ~ 90分钟)
+        state.premiumHistory.push({ time: nowTs, rate: premium });
+        if (state.premiumHistory.length > 60) state.premiumHistory.shift();
+
+        if (state.rate1hDirection !== 'warming_up' && Number.isFinite(rate1hAvgInclCurrent)) {
+            state.rate1hHistory.push({ time: nowTs, rate: rate1hAvgInclCurrent });
+            if (state.rate1hHistory.length > 240) state.rate1hHistory.shift();
+        }
+
+        // ⭐ premium 近 1H 均值快照 (与 rate1hHistory 同节奏/同暖机门槛, 6小时窗口)
+        if (state.rate1hDirection !== 'warming_up' && Number.isFinite(premium1hAvgInclCurrent)) {
+            state.premium1hHistory.push({ time: nowTs, rate: premium1hAvgInclCurrent });
+            if (state.premium1hHistory.length > 240) state.premium1hHistory.shift();
+        }
+
+        // 终端日志
+        const rate1hLabel = formatDirectionLabel(
+            state.rate1hDirection, state.isStrongSignal, state.isReversalWarning, state.rate1hSamples
+        );
+        const rate1hAvgStr = Number.isFinite(state.rate1hAvg) ? (state.rate1hAvg * 100).toFixed(4) + '%' : '--';
+
+        console.log(
+            `[${moment().format('HH:mm:ss')}] 价: ${price.toFixed(2)} | 瞬时: ${(predictedFundingRate * 100).toFixed(4)}% | 近1H均值: ${rate1hAvgStr} (${rate1hLabel}) | 上期结算: ${(lastSettledFundingRate * 100).toFixed(4)}%`
+        );
+    } catch (error) {
+        console.error('盯盘轮询失败:', error.message);
+    } finally {
+        isFetching = false;
+    }
+}
+
+// 清空历史数据 (仅保留给前端的"重置图表"使用)
+router.post('/reset', authMiddleware, (req, res) => {
+    state.historyData = [];
+    state.realTimeHistory = [];
+    state.rate1hHistory = [];
+    state.premiumHistory = [];
+    state.premium1hHistory = [];
+    state.lastSettledFundingRate = null;
+    state.predictedFundingRate = null;
+    state.prevPredictedFundingRate = null;
+    state.premium = null;
+    state.premium1hAvg = null;
+    state.rate1hDirection = 'warming_up';
+    state.rate1hSamples = 0;
+    state.isStrongSignal = false;
+    state.isReversalWarning = false;
+    state.stableDirection = 'warming_up';
+    state.pendingDirection = null;
+    state.pendingDirectionCount = 0;
+    state.currentPrice = 0;
+    state.indexPrice = 0;
+    state.interestRate = 0;
+    state.rate1hAvg = null;
+    state.rateDailySettledSum = null;
+    state.rateDailyWithPredict = null;
+
+    sendFeishuMsg('🧹 历史数据已清空', '盯盘状态已重置, 将在下次行情到达后重新暖机。');
+    res.json({ success: true });
+});
+
+// ================= 资金费率穿 0 轴检测（含状态持久化） =================
+// 配置项: 状态持久化文件路径
+const FUNDING_STATE_FILE = process.env.FUNDING_NOTIFY_STATE_PATH
+    || path.join(__dirname, 'data', 'funding_notify_state.json');
+
+function loadFundingNotifyState() {
+    try {
+        const raw = fs.readFileSync(FUNDING_STATE_FILE, 'utf8');
+        const obj = JSON.parse(raw);
+        if (obj && (obj.lastCrowdedSignal === 'LONG_CROWD' || obj.lastCrowdedSignal === 'SHORT_CROWD')) {
+            state.lastCrowdedSignal = obj.lastCrowdedSignal;
+            console.log(`[state] 资金费率通知状态已恢复: lastCrowdedSignal=${obj.lastCrowdedSignal}`);
+        }
+    } catch (e) { /* 文件不存在则忽略 */ }
+}
+function saveFundingNotifyState() {
+    try {
+        const dir = path.dirname(FUNDING_STATE_FILE);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(FUNDING_STATE_FILE, JSON.stringify({
+            lastCrowdedSignal: state.lastCrowdedSignal,
+            savedAt: new Date().toISOString(),
+        }, null, 2));
+    } catch (e) { console.error('[state] saveFundingNotifyState 失败:', e.message); }
+}
+loadFundingNotifyState();
+
+/**
+ * 只在"多头拥挤 ↔ 空头拥挤"之间切换时发穿轴消息（含经 neutral 中转）。
+ * 首次确立 crowded 信号不推送（因为没有"从"的方向）。
+ * 仅在穿 0 轴的瞬间推送一次，相同方向连续不重复。
+ */
+function detectRate1hCross(newDirection, rate1hAvg) {
+    let changed = false;
+    if (newDirection === 'long_crowded') {
+        if (state.lastCrowdedSignal === 'SHORT_CROWD') {
+            sendCrowdedCrossMsg('up', rate1hAvg);
+        }
+        if (state.lastCrowdedSignal !== 'LONG_CROWD') {
+            state.lastCrowdedSignal = 'LONG_CROWD';
+            changed = true;
+        }
+    } else if (newDirection === 'short_crowded') {
+        if (state.lastCrowdedSignal === 'LONG_CROWD') {
+            sendCrowdedCrossMsg('down', rate1hAvg);
+        }
+        if (state.lastCrowdedSignal !== 'SHORT_CROWD') {
+            state.lastCrowdedSignal = 'SHORT_CROWD';
+            changed = true;
+        }
+    }
+    // neutral / warming_up: 不更新 lastCrowdedSignal, 也不推送
+    if (changed) saveFundingNotifyState();
+}
+
+function sendCrowdedCrossMsg(direction, rate1hAvg) {
+    const isUp = direction === 'up';
+    const title = isUp
+        ? '🔥 资金费率信号：多头拥挤（向上穿 0 轴）'
+        : '💨 资金费率信号：空头拥挤（向下穿 0 轴）';
+    const crossDir = isUp ? '从负转正' : '从正转负';
+    const interpretation = isUp
+        ? '资金费率由负转正，多头开始付费给空头 → 情绪偏多；若后续继续攀升需警惕多头过度拥挤引发的反向猎杀。'
+        : '资金费率由正转负，空头开始付费给多头 → 情绪偏空；若后续继续走低需警惕空头过度拥挤引发的反向猎杀。';
+
+    sendFeishuRichMsg(title, [
+        [{ text: '⏰ 推送时间：', bold: true }, { text: new Date().toLocaleString() }],
+        [{ text: '📊 当前状态：', bold: true }, { text: isUp ? '多头拥挤' : '空头拥挤' }],
+        [{ text: '📐 穿轴方向：', bold: true }, { text: crossDir + '（近 1H 瞬时费率均值）' }],
+        [{ text: '🎯 当前 1H 均值：', bold: true }, { text: fmtPctMaybe(rate1hAvg) }],
+        [{ text: '💵 瞬时预测费率：', bold: true }, { text: fmtPctMaybe(state.predictedFundingRate) }],
+        [{ text: '💵 上期已结算：', bold: true }, { text: fmtPctMaybe(state.lastSettledFundingRate) }],
+        [{ text: '💡 解读：', bold: true }, { text: interpretation }],
+    ]);
+}
+
+// ================= 心跳 =================
+async function heartbeat(trigger = 'periodic', fromDirection = null) {
+    if (state.predictedFundingRate === null) {
+        if (trigger !== 'direction_change') {
+            sendFeishuMsg('⏳ 心跳: 尚未取到行情', '服务在线但 Binance 行情尚未首次就绪, 请关注。');
+        }
+        return;
+    }
+
+    const curLabel = formatDirectionLabel(
+        state.rate1hDirection, state.isStrongSignal, state.isReversalWarning, state.rate1hSamples
+    );
+
+    let title;
+    let header;
+    if (trigger === 'direction_change') {
+        const fromLabel = formatDirectionLabel(fromDirection, false, false, state.rate1hSamples);
+        title = '🔄 近1H情绪方向变化';
+        header = `方向切换: ${fromLabel}  →  ${curLabel}\n\n`;
+    } else if (trigger === 'initial') {
+        title = '🚀 首次数据心跳';
+        header = '';
+    } else {
+        title = '📊 每小时盯盘心跳';
+        header = '';
+    }
+
+    sendFeishuMsg(
+        title,
+        header +
+        `当前价格: ${state.currentPrice || '--'}\n` +
+        `🎯 近1H情绪: ${curLabel}\n` +
+        `近1H瞬时费率均值: ${fmtPctMaybe(state.rate1hAvg)} (采样 ${state.rate1hSamples} 点)\n` +
+        `当下瞬时费率: ${fmtPctMaybe(state.predictedFundingRate)}\n` +
+        `上期已结算 (参考): ${fmtPctMaybe(state.lastSettledFundingRate)}`
+    );
+}
+
+
+function start() {
+  void fetchBinanceData();
+  const poll = setInterval(fetchBinanceData, POLL_INTERVAL_MS);
+  const beat = setInterval(heartbeat, HEARTBEAT_INTERVAL_MS);
+  poll.unref(); beat.unref();
+  return () => { clearInterval(poll); clearInterval(beat); };
+}
+module.exports = { router, start, getState: () => state, fetchBinanceData, analyze1hRate };

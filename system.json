@@ -1,0 +1,10 @@
+{
+  "id": "funding-monitor",
+  "name": "BTCUSDT 资金费率盯盘",
+  "port": 3101,
+  "page": "index.html",
+  "data": [
+    "data/funding_notify_state.json",
+    "data/weighted_funding.json"
+  ]
+}

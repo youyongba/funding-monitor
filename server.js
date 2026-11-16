@@ -1,0 +1,20 @@
+'use strict';
+const runtime = require('./lib/runtime');
+const ctx = runtime.init();
+const express = require('express');
+const path = require('path');
+const app = express();
+app.use(express.json());
+
+const funding = require('./fundingCore');
+const analysis = require('./regimeModule');
+const { WeightedFundingService } = require('./funding/weightedFunding');
+const weighted = new WeightedFundingService();
+app.use('/api', funding.router);
+app.use('/api/regime', analysis.router);
+app.get('/api/status', (req, res) => res.json({ ...funding.getState(), weightedFunding: weighted.getState() }));
+app.get('/api/funding/weighted', (req, res) => res.json(weighted.getState()));
+app.use(express.static(path.join(ctx.root, 'public')));
+funding.start();
+weighted.start();
+runtime.serve(app, ctx);
