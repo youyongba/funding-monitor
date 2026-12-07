@@ -46,6 +46,43 @@ function renderRateValue(id, value) {
 
 function pad2(n) { return String(n).padStart(2, '0'); }
 
+const UTC8_OFFSET_MS = 8 * 60 * 60 * 1000;
+
+function toUtc8Parts(ts) {
+    const n = Number(ts);
+    if (!Number.isFinite(n)) return null;
+    const dt = new Date(n + UTC8_OFFSET_MS);
+    return {
+        year: dt.getUTCFullYear(),
+        month: dt.getUTCMonth() + 1,
+        day: dt.getUTCDate(),
+        hour: dt.getUTCHours(),
+        minute: dt.getUTCMinutes(),
+        second: dt.getUTCSeconds()
+    };
+}
+
+function fmtUtc8DateTime(ts, withSeconds = false) {
+    const p = toUtc8Parts(ts);
+    if (!p) return '--';
+    const base = `${p.year}-${pad2(p.month)}-${pad2(p.day)} ${pad2(p.hour)}:${pad2(p.minute)}`;
+    return withSeconds ? `${base}:${pad2(p.second)}` : base;
+}
+
+function fmtUtc8Time(ts) {
+    const p = toUtc8Parts(ts);
+    if (!p) return '--';
+    return `${pad2(p.hour)}:${pad2(p.minute)}:${pad2(p.second)}`;
+}
+
+function fmtUtc8Axis(ts, xAxisFormat /* 'mmdd' | 'hhmm' */) {
+    const p = toUtc8Parts(ts);
+    if (!p) return '';
+    return xAxisFormat === 'mmdd'
+        ? `${pad2(p.month)}-${pad2(p.day)} ${pad2(p.hour)}:${pad2(p.minute)}`
+        : `${pad2(p.hour)}:${pad2(p.minute)}`;
+}
+
 function toTimeSeries(history) {
     // Keep exchange precision in chart data; formatting must not flatten nearby values.
     return history.map(d => [d.time, Number.isFinite(d.rate) ? d.rate : null]);
@@ -67,6 +104,30 @@ function weightedNumber(rate) {
     return typeof rate === 'number' && Number.isFinite(rate) ? (rate * 100).toFixed(8) : '--';
 }
 
+function calcWeightedFundingAverages(history) {
+    let posSum = 0;
+    let posCount = 0;
+    let negSum = 0;
+    let negCount = 0;
+    for (const bar of (history || [])) {
+        const rate = bar?.close;
+        if (typeof rate !== 'number' || !Number.isFinite(rate)) continue;
+        if (rate > 0) {
+            posSum += rate;
+            posCount++;
+        } else if (rate < 0) {
+            negSum += rate;
+            negCount++;
+        }
+    }
+    return {
+        positiveAvg: posCount > 0 ? posSum / posCount : null,
+        positiveCount: posCount,
+        negativeAvg: negCount > 0 ? negSum / negCount : null,
+        negativeCount: negCount
+    };
+}
+
 function setWeightedInterval(interval) {
     if (!['8h', '1h'].includes(interval)) return;
     weightedInterval = interval;
@@ -76,23 +137,67 @@ function setWeightedInterval(interval) {
 
 function getWeightedChartOption(history) {
     const points = history.map(bar => [bar.time, bar.close * 100]);
+    const averages = calcWeightedFundingAverages(history);
     const option = getChartOption(points, '持仓加权费率 close', 'mmdd');
     // CoinGlass-style numbers are percentage points, NOT the raw decimal used by other charts.
+    option.grid = { left: '2%', right: '2%', bottom: '8%', top: '14%', containLabel: true };
     option.yAxis.name = '费率数值（百分比口径）';
     option.yAxis.axisLabel.formatter = value => Number(value).toFixed(6);
     option.series = [option.series[0]];
     option.series[0].large = false;
+    const markLineData = [];
+    if (averages.positiveAvg !== null) {
+        markLineData.push({
+            name: '正费率均值',
+            yAxis: averages.positiveAvg * 100,
+            lineStyle: { color: '#10b981', type: 'dashed', width: 2 },
+            label: {
+                show: true,
+                position: 'insideEndTop',
+                formatter: `正费率均值 ${weightedNumber(averages.positiveAvg)} (${averages.positiveCount}根)`,
+                color: '#10b981',
+                backgroundColor: 'rgba(9, 11, 17, 0.85)',
+                padding: [2, 6],
+                borderRadius: 4,
+                fontSize: 11
+            }
+        });
+    }
+    if (averages.negativeAvg !== null) {
+        markLineData.push({
+            name: '负费率均值',
+            yAxis: averages.negativeAvg * 100,
+            lineStyle: { color: '#ef4444', type: 'dashed', width: 2 },
+            label: {
+                show: true,
+                position: 'insideEndBottom',
+                formatter: `负费率均值 ${weightedNumber(averages.negativeAvg)} (${averages.negativeCount}根)`,
+                color: '#ef4444',
+                backgroundColor: 'rgba(9, 11, 17, 0.85)',
+                padding: [2, 6],
+                borderRadius: 4,
+                fontSize: 11
+            }
+        });
+    }
+    if (markLineData.length) {
+        option.series[0].markLine = {
+            symbol: ['none', 'none'],
+            silent: true,
+            data: markLineData
+        };
+    }
     option.animation = false;
     option.tooltip.formatter = params => {
         const point = params[0]?.value;
         const bar = history.find(item => item.time === point?.[0]);
         if (!bar) return '';
-        const start = new Date(bar.time).toISOString().slice(0, 16).replace('T', ' ');
-        const last = new Date(bar.lastSampleAt).toISOString().slice(0, 19).replace('T', ' ');
-        return `${start} UTC<br/>加权 close: <b>${weightedNumber(bar.close)}</b>` +
+        const start = fmtUtc8DateTime(bar.time, false);
+        const last = fmtUtc8DateTime(bar.lastSampleAt, true);
+        return `${start} (东八区)<br/>加权 close: <b>${weightedNumber(bar.close)}</b>` +
             `<br/>百分比: ${fmtPct(bar.close)}<br/>原始小数: ${fmtRateNumber(bar.close)}` +
             `<br/>O / H / L: ${weightedNumber(bar.open)} / ${weightedNumber(bar.high)} / ${weightedNumber(bar.low)}` +
-            `<br/>实际采样: ${bar.samples} 次<br/>最后采样: ${last} UTC`;
+            `<br/>实际采样: ${bar.samples} 次<br/>最后采样: ${last} (东八区)`;
     };
     return option;
 }
@@ -109,6 +214,7 @@ function renderWeightedFunding(data) {
     const statusEl = document.getElementById('weightedFundingStatus');
     const sourcesEl = document.getElementById('weightedFundingSources');
     const hintEl = document.getElementById('weightedFundingHistoryHint');
+    const averagesEl = document.getElementById('weightedFundingAverages');
     if (!valueEl || !statusEl || !sourcesEl || !hintEl) return;
     const current = data?.current;
     const venueCount = data?.venues?.length || current?.sources?.length || 4;
@@ -127,7 +233,7 @@ function renderWeightedFunding(data) {
             (reasons ? `原因：${reasons}。` : '') +
             (validCurrent ? '当前显示为上次有效值，非实时。' : '');
     } else {
-        statusEl.textContent = `固定覆盖 ${venueCount} 家 · 单边持仓合计 ${(current.totalOpenInterestUsd / 1e9).toFixed(3)}B USD · 更新 ${new Date(current.observedAt).toLocaleTimeString('zh-CN', { hour12: false })}`;
+        statusEl.textContent = `固定覆盖 ${venueCount} 家 · 单边持仓合计 ${(current.totalOpenInterestUsd / 1e9).toFixed(3)}B USD · 更新 ${fmtUtc8Time(current.observedAt)} (东八区)`;
     }
     if (data?.storageError) statusEl.textContent += ` ${data.storageError}`;
     statusEl.className = 'rate-note weighted-status' + (data?.fresh && !data.storageError ? '' : ' warning');
@@ -136,8 +242,19 @@ function renderWeightedFunding(data) {
         `<td>${(source.openInterestUsd / 1e9).toFixed(3)}B</td><td>${(source.weight * 100).toFixed(2)}%</td></tr>`
     ).join('') : `<tr><td colspan="4">等待 ${venueCount} 家交易所真实数据，不使用零值替代缺失数据。</td></tr>`;
     const history = (weightedInterval === '8h' ? data?.history8h : data?.history1h) || [];
+    const intervalLabel = weightedInterval === '8h' ? '8小时' : '1小时';
+    const averages = calcWeightedFundingAverages(history);
+    if (averagesEl) {
+        const posHtml = averages.positiveAvg !== null
+            ? `<span class="weighted-avg-item positive">正费率均值 (${intervalLabel}): ${weightedNumber(averages.positiveAvg)} (${averages.positiveCount}根)</span>`
+            : `<span class="weighted-avg-item empty">正费率均值 (${intervalLabel}): 暂无</span>`;
+        const negHtml = averages.negativeAvg !== null
+            ? `<span class="weighted-avg-item negative">负费率均值 (${intervalLabel}): ${weightedNumber(averages.negativeAvg)} (${averages.negativeCount}根)</span>`
+            : `<span class="weighted-avg-item empty">负费率均值 (${intervalLabel}): 暂无</span>`;
+        averagesEl.innerHTML = posHtml + negHtml;
+    }
     hintEl.textContent = `已积累 ${history.length} 根 ${weightedInterval === '8h' ? '8 小时' : '1 小时'}柱。` +
-        '历史从首次成功采样开始，每根为 UTC 时间窗口内最后一次有效加权值（close），缺失窗口留空；非结算费率，不按当前持仓反推过去历史。';
+        '时间均按东八区（UTC+8）显示，每根为对应时间窗口内最后一次有效加权值（close），缺失窗口留空；非结算费率，不按当前持仓反推过去历史。';
     if (data?.legacyHistory) hintEl.textContent += ' 旧三家历史已单独保留，新增四家历史从升级后完整采样开始，两种口径不混用。';
     const fp = `${weightedInterval}|${JSON.stringify(history)}`;
     if (weightedFingerprint !== fp) {
@@ -148,15 +265,7 @@ function renderWeightedFunding(data) {
 }
 
 function getChartOption(timeSeries, seriesName, xAxisFormat /* 'mmdd' | 'hhmm' */) {
-    const fmtAxis = xAxisFormat === 'mmdd'
-        ? ts => {
-            const dt = new Date(ts);
-            return `${dt.getMonth() + 1}-${dt.getDate()} ${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
-        }
-        : ts => {
-            const dt = new Date(ts);
-            return `${pad2(dt.getHours())}:${pad2(dt.getMinutes())}`;
-        };
+    const fmtAxis = ts => fmtUtc8Axis(ts, xAxisFormat);
 
     return {
         tooltip: {

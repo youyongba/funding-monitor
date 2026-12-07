@@ -245,6 +245,51 @@ button:disabled {
     text-align: left;
 }
 
+.weighted-avg-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    align-items: center;
+    margin: 4px 0 10px;
+    font-size: 12px;
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+}
+
+.weighted-avg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: #090b11;
+    border: 1px solid #1e2430;
+    color: #94a3b8;
+    white-space: nowrap;
+}
+
+.weighted-avg-item::before {
+    content: '';
+    display: inline-block;
+    width: 14px;
+    border-top: 2px dashed currentColor;
+    flex-shrink: 0;
+}
+
+.weighted-avg-item.positive {
+    color: #10b981;
+    border-color: rgba(16, 185, 129, 0.3);
+}
+
+.weighted-avg-item.negative {
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.3);
+}
+
+.weighted-avg-item.empty {
+    color: #64748b;
+}
+
 .price-text {
     font-size: 32px;
     color: #10b981;

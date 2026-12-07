@@ -114,8 +114,12 @@
                     <tbody id="weightedFundingSources"><tr><td colspan="4">等待真实数据...</td></tr></tbody>
                 </table>
             </div>
+            <div class="weighted-avg-bar" id="weightedFundingAverages">
+                <span class="weighted-avg-item empty">正费率均值：--</span>
+                <span class="weighted-avg-item empty">负费率均值：--</span>
+            </div>
             <div id="chartWeightedFunding" class="chart"></div>
-            <p class="rate-note" id="weightedFundingHistoryHint">历史从首次成功采样开始积累，每根柱子表示所选 UTC 时间窗口内最后一次采样的加权费率；不是已结算费用，不回填虚构历史。</p>
+            <p class="rate-note" id="weightedFundingHistoryHint">历史从首次成功采样开始积累，时间均按东八区（UTC+8）显示，每根柱子表示对应时间窗口内最后一次采样的加权费率；不是已结算费用，不回填虚构历史。</p>
         </div>
     </div>
 

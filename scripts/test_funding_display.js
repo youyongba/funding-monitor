@@ -30,7 +30,7 @@ function harness() {
         fetch: async () => { throw new Error('Network disabled in display tests'); }
     };
     const source = fs.readFileSync(path.join(root, 'public/script.js'), 'utf8');
-    vm.runInNewContext(source + '\nmodule.exports = { fmtRateNumber, fmtPct, toTimeSeries, getChartOption, renderRateValue, updateSettledHistoryHint, renderChartIfChanged, weightedNumber, getWeightedChartOption, renderWeightedFunding, setWeightedInterval };', sandbox);
+    vm.runInNewContext(source + '\nmodule.exports = { fmtRateNumber, fmtPct, toTimeSeries, getChartOption, renderRateValue, updateSettledHistoryHint, renderChartIfChanged, weightedNumber, calcWeightedFundingAverages, fmtUtc8DateTime, fmtUtc8Time, fmtUtc8Axis, getWeightedChartOption, renderWeightedFunding, setWeightedInterval };', sandbox);
     return { ...sandbox.module.exports, elements, instances };
 }
 
@@ -167,4 +167,59 @@ test('聚合失败显示具体原因且错误文案作为纯文本渲染', () =>
     assert.match(status, /已暂停新增历史点/);
     assert.match(status, /原因：聚合校验：跨交易所数据时间差过大 <详情>/);
     assert.match(status, /非实时/);
+});
+
+test('加权图8小时和1小时分别计算正负费率平均线，零值不混入且缺失侧不补零', () => {
+    const h = harness();
+    const base = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const bar = (offsetH, close) => ({
+        time: base + offsetH * 3600000, open: close, high: close, low: close, close,
+        firstSampleAt: base + offsetH * 3600000, lastSampleAt: base + offsetH * 3600000 + 60000, samples: 1
+    });
+    const data = weightedFixture();
+    data.history8h = [bar(0, 0.0001), bar(8, 0.0003), bar(16, 0), bar(24, -0.0002), bar(32, -0.0004)];
+    data.history1h = [bar(0, 0.00008), bar(1, 0.00012)];
+
+    h.renderWeightedFunding(data);
+    const opt8h = h.instances.chartWeightedFunding.options[0];
+    const lines8h = opt8h.series[0].markLine.data;
+    assert.equal(lines8h.length, 2);
+    const pos8h = lines8h.find(item => item.name === '正费率均值');
+    const neg8h = lines8h.find(item => item.name === '负费率均值');
+    assert.ok(Math.abs(pos8h.yAxis - 0.02) < 1e-12);
+    assert.ok(Math.abs(neg8h.yAxis - (-0.03)) < 1e-12);
+    assert.match(h.elements.get('weightedFundingAverages').innerHTML, /正费率均值 \(8小时\): 0\.02000000 \(2根\)/);
+    assert.match(h.elements.get('weightedFundingAverages').innerHTML, /负费率均值 \(8小时\): -0\.03000000 \(2根\)/);
+
+    h.setWeightedInterval('1h');
+    const opt1h = h.instances.chartWeightedFunding.options[1];
+    const lines1h = opt1h.series[0].markLine.data;
+    assert.equal(lines1h.length, 1);
+    assert.equal(lines1h[0].name, '正费率均值');
+    assert.ok(Math.abs(lines1h[0].yAxis - 0.01) < 1e-12);
+    assert.match(h.elements.get('weightedFundingAverages').innerHTML, /正费率均值 \(1小时\): 0\.01000000 \(2根\)/);
+    assert.match(h.elements.get('weightedFundingAverages').innerHTML, /负费率均值 \(1小时\): 暂无/);
+});
+
+test('加权图表和状态时间均按东八区显示', () => {
+    const h = harness();
+    // 2026-01-01 16:00:00 UTC -> 2026-01-02 00:00:00 UTC+8 (跨日边界)
+    const time = Date.UTC(2026, 0, 1, 16, 0, 0);
+    const lastSampleAt = Date.UTC(2026, 0, 1, 16, 5, 9);
+    const data = weightedFixture();
+    data.current.observedAt = lastSampleAt;
+    data.history8h = [{
+        time, open: 0.0001, high: 0.0001, low: 0.0001, close: 0.0001,
+        firstSampleAt: time, lastSampleAt, samples: 3
+    }];
+
+    h.renderWeightedFunding(data);
+    const opt = h.instances.chartWeightedFunding.options[0];
+    assert.equal(opt.xAxis.axisLabel.formatter(time), '01-02 00:00');
+    const tooltip = opt.tooltip.formatter([{ value: opt.series[0].data[0] }]);
+    assert.match(tooltip, /2026-01-02 00:00 \(东八区\)/);
+    assert.match(tooltip, /最后采样: 2026-01-02 00:05:09 \(东八区\)/);
+    assert.doesNotMatch(tooltip, /\bUTC\b/);
+    assert.match(h.elements.get('weightedFundingStatus').textContent, /更新 00:05:09 \(东八区\)/);
+    assert.match(h.elements.get('weightedFundingHistoryHint').textContent, /东八区（UTC\+8）/);
 });
