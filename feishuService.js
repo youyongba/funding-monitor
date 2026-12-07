@@ -93,13 +93,23 @@ function sendFeishuMsg(title, text, isAlert = false) {
  *     [{text:'止损:', bold:true}, {text:' 75463.89'}]
  *   ]
  */
+function isFeishuConfigured() {
+    return Boolean(
+        FEISHU_APP_ID &&
+        FEISHU_APP_SECRET &&
+        FEISHU_RECEIVE_ID &&
+        FEISHU_RECEIVE_ID_TYPE &&
+        VALID_RECEIVE_TYPES.includes(FEISHU_RECEIVE_ID_TYPE)
+    );
+}
+
 async function feishuSendRichImpl(title, contentLines, retry = 2) {
     if (!FEISHU_RECEIVE_ID || !FEISHU_RECEIVE_ID_TYPE || !VALID_RECEIVE_TYPES.includes(FEISHU_RECEIVE_ID_TYPE)) {
         console.log(`[飞书通知跳过] 未正确配置接收方 (type=${FEISHU_RECEIVE_ID_TYPE}): ${title}`);
-        return;
+        return { ok: false, error: '未正确配置飞书接收方' };
     }
     const token = await getFeishuToken();
-    if (!token) return;
+    if (!token) return { ok: false, error: '获取飞书 Token 失败或未配置飞书应用凭证' };
 
     // 转 Feishu post content 结构
     const post_content = contentLines.map(line =>
@@ -124,11 +134,13 @@ async function feishuSendRichImpl(title, contentLines, retry = 2) {
             );
             if (resp.data && resp.data.code !== 0) {
                 console.error('飞书富文本业务错误:', resp.data);
-                lastErr = new Error(`biz=${resp.data.code}`);
+                lastErr = new Error(resp.data.msg || `biz=${resp.data.code}`);
                 // 99991663/99991664 token 过期类错误才重试
-                if (![99991663, 99991664].includes(resp.data.code)) return;
+                if (![99991663, 99991664].includes(resp.data.code)) {
+                    return { ok: false, error: lastErr.message };
+                }
             } else {
-                return; // 成功
+                return { ok: true }; // 成功
             }
         } catch (err) {
             lastErr = err;
@@ -136,7 +148,9 @@ async function feishuSendRichImpl(title, contentLines, retry = 2) {
         }
         if (attempt < retry) await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
     }
-    if (lastErr) console.error('飞书富文本最终失败:', lastErr.message);
+    const errMsg = lastErr?.response?.data?.msg || lastErr?.message || '飞书发送失败';
+    if (lastErr) console.error('飞书富文本最终失败:', errMsg);
+    return { ok: false, error: errMsg };
 }
 
 function sendFeishuRichMsg(title, contentLines) {
@@ -151,5 +165,26 @@ function sendFeishuRichMsg(title, contentLines) {
         .finally(() => { feishuQueueDepth--; });
 }
 
+function sendFeishuRichMsgAsync(title, contentLines) {
+    if (feishuQueueDepth >= FEISHU_QUEUE_MAX_DEPTH) {
+        return Promise.resolve({ ok: false, error: '飞书发送队列已满，请稍后重试' });
+    }
+    feishuQueueDepth++;
+    let result = { ok: false, error: '飞书发送异常' };
+    const task = feishuQueue
+        .then(async () => {
+            result = await feishuSendRichImpl(title, contentLines);
+        })
+        .catch(e => {
+            console.error('飞书富文本队列异常:', e.message);
+            result = { ok: false, error: e.message || '飞书发送异常' };
+        })
+        .finally(() => {
+            feishuQueueDepth--;
+        });
+    feishuQueue = task;
+    return task.then(() => result);
+}
 
-module.exports = { sendFeishuMsg, sendFeishuRichMsg };
+
+module.exports = { sendFeishuMsg, sendFeishuRichMsg, sendFeishuRichMsgAsync, isFeishuConfigured };

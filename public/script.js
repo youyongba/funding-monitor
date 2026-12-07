@@ -567,3 +567,36 @@ async function copyCurrentData() {
         alert('复制失败: ' + e.message);
     }
 }
+
+async function pushWeighted1hToFeishu() {
+    const btn = document.getElementById('weightedFeishuBtn');
+    const hint = document.getElementById('statusHint');
+    if (!btn) return;
+    const originalText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '推送中...';
+    try {
+        const res = await fetch('/api/funding/weighted/notify', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        btn.textContent = '已推送飞书';
+        if (hint) {
+            hint.textContent = `已推送正/负费率均值 (1H) 到飞书 (${fmtUtc8Time(data.sentAt)} 东八区)`;
+        }
+    } catch (e) {
+        btn.textContent = '推送失败';
+        if (hint) hint.textContent = `飞书推送失败: ${e.message}`;
+        alert('飞书推送失败: ' + e.message);
+    } finally {
+        setTimeout(() => {
+            btn.disabled = false;
+            btn.textContent = originalText;
+        }, 2500);
+    }
+}

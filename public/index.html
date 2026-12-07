@@ -102,10 +102,13 @@
         <div class="card chart-container">
             <div class="weighted-chart-header">
                 <h3>持仓加权平均资金费率 · close（自算版）</h3>
-                <select id="weightedFundingInterval" aria-label="加权费率历史周期" onchange="setWeightedInterval(this.value)">
-                    <option value="8h">8 小时</option>
-                    <option value="1h">1 小时</option>
-                </select>
+                <div class="weighted-chart-controls">
+                    <button type="button" id="weightedFeishuBtn" class="weighted-notify-btn" onclick="pushWeighted1hToFeishu()">推送飞书 (1H均值)</button>
+                    <select id="weightedFundingInterval" aria-label="加权费率历史周期" onchange="setWeightedInterval(this.value)">
+                        <option value="8h">8 小时</option>
+                        <option value="1h">1 小时</option>
+                    </select>
+                </div>
             </div>
             <p class="rate-note">固定覆盖 Binance / Bybit / OKX 的 BTC USDT 永续及 Hyperliquid 的 BTC USDC 永续，按单边美元等值持仓加权，费率统一到 8 小时。数值 0.0097 表示 0.0097%，与截图显示单位一致；并非 CoinGlass 官方数据。</p>
             <div class="weighted-source-table">

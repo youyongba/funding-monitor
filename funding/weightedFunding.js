@@ -6,10 +6,111 @@ const path = require('path');
 const { httpAgent, httpsAgent } = require('../lib/httpAgents');
 
 const HOUR = 3600000;
+const UTC8_OFFSET_MS = 8 * HOUR;
 const SAMPLE_INTERVAL = 90000;
 const MAX_AGE = 180000;
 const LEGACY_VENUES = ['Binance', 'Bybit', 'OKX'];
 const VENUES = [...LEGACY_VENUES, 'Hyperliquid'];
+
+function pad2(n) {
+    return String(n).padStart(2, '0');
+}
+
+function formatUtc8DateTime(ts, withSeconds = true) {
+    const n = Number(ts);
+    if (!Number.isFinite(n)) return '--';
+    const dt = new Date(n + UTC8_OFFSET_MS);
+    const base = `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())} ${pad2(dt.getUTCHours())}:${pad2(dt.getUTCMinutes())}`;
+    return withSeconds ? `${base}:${pad2(dt.getUTCSeconds())}` : base;
+}
+
+function formatWeightedRate(rate) {
+    return typeof rate === 'number' && Number.isFinite(rate) ? (rate * 100).toFixed(8) : '--';
+}
+
+function formatWeightedPct(rate) {
+    return typeof rate === 'number' && Number.isFinite(rate) ? `${(rate * 100).toFixed(6)}%` : '--';
+}
+
+function calcWeightedFundingAverages(history) {
+    let posSum = 0;
+    let posCount = 0;
+    let negSum = 0;
+    let negCount = 0;
+    for (const bar of (history || [])) {
+        const rate = bar?.close;
+        if (typeof rate !== 'number' || !Number.isFinite(rate)) continue;
+        if (rate > 0) {
+            posSum += rate;
+            posCount++;
+        } else if (rate < 0) {
+            negSum += rate;
+            negCount++;
+        }
+    }
+    return {
+        positiveAvg: posCount > 0 ? posSum / posCount : null,
+        positiveCount: posCount,
+        negativeAvg: negCount > 0 ? negSum / negCount : null,
+        negativeCount: negCount
+    };
+}
+
+function buildWeighted1hSummary(weightedState) {
+    const history1h = Array.isArray(weightedState?.history1h) ? weightedState.history1h : [];
+    const averages = calcWeightedFundingAverages(history1h);
+    const currentRate = weightedState?.current?.rate;
+    const hasCurrent = typeof currentRate === 'number' && Number.isFinite(currentRate);
+    const freshTag = weightedState?.fresh ? '' : ' [非实时]';
+    const currentText = hasCurrent
+        ? `${formatWeightedRate(currentRate)} (${formatWeightedPct(currentRate)})${freshTag}`
+        : '--';
+    const positiveText = averages.positiveAvg !== null
+        ? `${formatWeightedRate(averages.positiveAvg)} (${averages.positiveCount}根)`
+        : '暂无';
+    const negativeText = averages.negativeAvg !== null
+        ? `${formatWeightedRate(averages.negativeAvg)} (${averages.negativeCount}根)`
+        : '暂无';
+    const latestBar = history1h.length ? history1h[history1h.length - 1] : null;
+    return {
+        ...averages,
+        totalBars: history1h.length,
+        fresh: Boolean(weightedState?.fresh),
+        currentRate: hasCurrent ? currentRate : null,
+        currentText,
+        positiveText,
+        negativeText,
+        latestBar
+    };
+}
+
+function buildWeighted1hFeishuPayload(weightedState, nowTs = Date.now()) {
+    const summary = buildWeighted1hSummary(weightedState);
+    const lines = [
+        [{ text: '⏰ 推送时间：', bold: true }, { text: `${formatUtc8DateTime(nowTs, true)} (东八区)` }],
+        [{ text: '⚖️ 持仓加权费率(8h口径)：', bold: true }, { text: summary.currentText }],
+        [{ text: '📈 正费率均值 (1H)：', bold: true }, { text: summary.positiveText }],
+        [{ text: '📉 负费率均值 (1H)：', bold: true }, { text: summary.negativeText }],
+    ];
+    if (summary.latestBar) {
+        lines.push([
+            { text: '🕯️ 最新 1H 柱 close：', bold: true },
+            { text: `${formatWeightedRate(summary.latestBar.close)} (${formatUtc8DateTime(summary.latestBar.time, false)} 东八区，采样 ${summary.latestBar.samples} 次)` }
+        ]);
+    }
+    const venues = Array.isArray(weightedState?.venues) && weightedState.venues.length
+        ? weightedState.venues.join(' / ')
+        : VENUES.join(' / ');
+    lines.push([
+        { text: '📦 统计口径：', bold: true },
+        { text: `已积累 ${summary.totalBars} 根 1H 柱（${venues}，百分比数值口径）` }
+    ]);
+    return {
+        title: '📊 持仓加权资金费率均值（1H）',
+        lines,
+        summary
+    };
+}
 
 function number(value, label, positive = false) {
     if (value == null || value === '' || typeof value === 'boolean') throw new Error(`${label}缺失`);
@@ -292,4 +393,18 @@ class WeightedFundingService {
     }
 }
 
-module.exports = { WeightedFundingService, weightedAverage, recordBar, collectBinance, collectBybit, collectOkx, collectHyperliquid };
+module.exports = {
+    WeightedFundingService,
+    weightedAverage,
+    recordBar,
+    collectBinance,
+    collectBybit,
+    collectOkx,
+    collectHyperliquid,
+    calcWeightedFundingAverages,
+    buildWeighted1hSummary,
+    buildWeighted1hFeishuPayload,
+    formatWeightedRate,
+    formatWeightedPct,
+    formatUtc8DateTime
+};

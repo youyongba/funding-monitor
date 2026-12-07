@@ -3,7 +3,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { WeightedFundingService, collectHyperliquid } = require('../funding/weightedFunding');
+const {
+    WeightedFundingService,
+    collectHyperliquid,
+    calcWeightedFundingAverages,
+    buildWeighted1hFeishuPayload
+} = require('../funding/weightedFunding');
+const { formatHeartbeatWeightedLines } = require('../fundingCore');
 
 const HOUR = 3600000;
 
@@ -205,6 +211,39 @@ test('即使聚合刚更新，源数据超过时效也立即标记为非实时',
     h.advance(2000);
     assert.equal(h.service.getState().fresh, false);
     assert.equal(h.service.getState().status, 'stale');
+});
+
+test('1H正负费率均值飞书推送与心跳文案准确计算且按东八区显示', () => {
+    const base = Date.UTC(2026, 0, 1, 16, 0, 0); // 2026-01-02 00:00:00 东八区
+    const bar = (hOffset, close) => ({
+        time: base + hOffset * HOUR, open: close, high: close, low: close, close,
+        firstSampleAt: base + hOffset * HOUR, lastSampleAt: base + hOffset * HOUR + 60000, samples: 5
+    });
+    const history1h = [bar(0, 0.0001), bar(1, 0.0003), bar(2, 0), bar(3, -0.0002), bar(4, -0.0004)];
+    const averages = calcWeightedFundingAverages(history1h);
+    assert.equal(averages.positiveCount, 2);
+    assert.equal(averages.negativeCount, 2);
+    assert.ok(Math.abs(averages.positiveAvg - 0.0002) < 1e-12);
+    assert.ok(Math.abs(averages.negativeAvg - (-0.0003)) < 1e-12);
+
+    const state = {
+        fresh: true,
+        venues: ['Binance', 'Bybit', 'OKX', 'Hyperliquid'],
+        current: { rate: -0.0004 },
+        history1h
+    };
+    const payload = buildWeighted1hFeishuPayload(state, base + 4 * HOUR + 5000);
+    const flatText = payload.lines.map(line => line.map(seg => seg.text).join('')).join('\n');
+    assert.match(payload.title, /1H/);
+    assert.match(flatText, /2026-01-02 04:00:05 \(东八区\)/);
+    assert.match(flatText, /正费率均值 \(1H\)：0\.02000000 \(2根\)/);
+    assert.match(flatText, /负费率均值 \(1H\)：-0\.03000000 \(2根\)/);
+    assert.match(flatText, /2026-01-02 04:00 东八区/);
+
+    const heartbeatLines = formatHeartbeatWeightedLines({ ...state, fresh: false, history1h: [bar(0, 0.0001)] });
+    assert.match(heartbeatLines, /\[非实时\]/);
+    assert.match(heartbeatLines, /正费率均值 \(1H\): 0\.01000000 \(1根\)/);
+    assert.match(heartbeatLines, /负费率均值 \(1H\): 暂无/);
 });
 
 test('不同公开接口更新节奏超过60秒但仍在3分钟内时允许完整四家采样', async () => {

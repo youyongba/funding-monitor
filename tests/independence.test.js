@@ -73,6 +73,13 @@ test('项目移出原仓库后仍能独立启动，页面和核心接口完整',
       ]) {
         assert.equal((await fetch(run.url + route, { method })).status, 404);
       }
+      const notifyRes = await fetch(run.url + '/api/funding/weighted/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      assert.equal(notifyRes.status, 503);
+      assert.equal((await notifyRes.json()).ok, false);
     }
     assert.equal((await fetch(run.url + '/' + manifest.page)).status, 200);
     const endpoints = {

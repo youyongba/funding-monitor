@@ -209,6 +209,33 @@ button:disabled {
     margin: 0;
     padding: 0;
     border: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.weighted-chart-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.weighted-notify-btn {
+    width: auto;
+    margin: 0;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: #00796b;
+    color: #f8fafc;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.weighted-notify-btn:hover {
+    background: #00897b;
+    box-shadow: 0 4px 12px rgba(0, 121, 107, 0.35);
 }
 
 .weighted-chart-header select {

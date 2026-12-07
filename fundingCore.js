@@ -6,7 +6,31 @@ const path = require('path');
 const express = require('express');
 const { httpAgent, httpsAgent } = require('./lib/httpAgents');
 const { sendFeishuMsg, sendFeishuRichMsg } = require('./feishuService');
+const { buildWeighted1hSummary, formatUtc8DateTime } = require('./funding/weightedFunding');
 const router = express.Router();
+let weightedStateProvider = null;
+
+function setWeightedProvider(fn) {
+    weightedStateProvider = typeof fn === 'function' ? fn : null;
+}
+
+function getWeighted1hSummary() {
+    if (!weightedStateProvider) return null;
+    try {
+        const weightedState = weightedStateProvider();
+        return weightedState ? buildWeighted1hSummary(weightedState) : null;
+    } catch (_) {
+        return null;
+    }
+}
+
+function formatHeartbeatWeightedLines(weightedState) {
+    if (!weightedState) return '';
+    const summary = buildWeighted1hSummary(weightedState);
+    return `\n持仓加权费率(四平台8h口径): ${summary.currentText}` +
+        `\n正费率均值 (1H): ${summary.positiveText}` +
+        `\n负费率均值 (1H): ${summary.negativeText}`;
+}
 const CONFIG_AUTH_TOKEN = process.env.CONFIG_AUTH_TOKEN || '';
 
 const BINANCE_TIMEOUT_MS = parseInt(process.env.BINANCE_TIMEOUT_MS, 10) || 10000;
@@ -401,15 +425,24 @@ function sendCrowdedCrossMsg(direction, rate1hAvg) {
         ? '资金费率由负转正，多头开始付费给空头 → 情绪偏多；若后续继续攀升需警惕多头过度拥挤引发的反向猎杀。'
         : '资金费率由正转负，空头开始付费给多头 → 情绪偏空；若后续继续走低需警惕空头过度拥挤引发的反向猎杀。';
 
-    sendFeishuRichMsg(title, [
-        [{ text: '⏰ 推送时间：', bold: true }, { text: new Date().toLocaleString() }],
+    const weightedSummary = getWeighted1hSummary();
+    const richLines = [
+        [{ text: '⏰ 推送时间：', bold: true }, { text: `${formatUtc8DateTime(Date.now(), true)} (东八区)` }],
         [{ text: '📊 当前状态：', bold: true }, { text: isUp ? '多头拥挤' : '空头拥挤' }],
         [{ text: '📐 穿轴方向：', bold: true }, { text: crossDir + '（近 1H 瞬时费率均值）' }],
         [{ text: '🎯 当前 1H 均值：', bold: true }, { text: fmtPctMaybe(rate1hAvg) }],
         [{ text: '💵 瞬时预测费率：', bold: true }, { text: fmtPctMaybe(state.predictedFundingRate) }],
         [{ text: '💵 上期已结算：', bold: true }, { text: fmtPctMaybe(state.lastSettledFundingRate) }],
-        [{ text: '💡 解读：', bold: true }, { text: interpretation }],
-    ]);
+    ];
+    if (weightedSummary) {
+        richLines.push(
+            [{ text: '⚖️ 持仓加权费率(8h口径)：', bold: true }, { text: weightedSummary.currentText }],
+            [{ text: '📈 正费率均值 (1H)：', bold: true }, { text: weightedSummary.positiveText }],
+            [{ text: '📉 负费率均值 (1H)：', bold: true }, { text: weightedSummary.negativeText }]
+        );
+    }
+    richLines.push([{ text: '💡 解读：', bold: true }, { text: interpretation }]);
+    sendFeishuRichMsg(title, richLines);
 }
 
 // ================= 心跳 =================
@@ -439,14 +472,17 @@ async function heartbeat(trigger = 'periodic', fromDirection = null) {
         header = '';
     }
 
+    const weightedLines = weightedStateProvider ? formatHeartbeatWeightedLines(weightedStateProvider()) : '';
     sendFeishuMsg(
         title,
         header +
+        `推送时间: ${formatUtc8DateTime(Date.now(), true)} (东八区)\n` +
         `当前价格: ${state.currentPrice || '--'}\n` +
         `🎯 近1H情绪: ${curLabel}\n` +
         `近1H瞬时费率均值: ${fmtPctMaybe(state.rate1hAvg)} (采样 ${state.rate1hSamples} 点)\n` +
         `当下瞬时费率: ${fmtPctMaybe(state.predictedFundingRate)}\n` +
-        `上期已结算 (参考): ${fmtPctMaybe(state.lastSettledFundingRate)}`
+        `上期已结算 (参考): ${fmtPctMaybe(state.lastSettledFundingRate)}` +
+        weightedLines
     );
 }
 
@@ -458,4 +494,13 @@ function start() {
   poll.unref(); beat.unref();
   return () => { clearInterval(poll); clearInterval(beat); };
 }
-module.exports = { router, start, getState: () => state, fetchBinanceData, analyze1hRate };
+module.exports = {
+    router,
+    start,
+    getState: () => state,
+    fetchBinanceData,
+    analyze1hRate,
+    setWeightedProvider,
+    heartbeat,
+    formatHeartbeatWeightedLines
+};
