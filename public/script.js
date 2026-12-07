@@ -104,11 +104,15 @@ function weightedNumber(rate) {
     return typeof rate === 'number' && Number.isFinite(rate) ? (rate * 100).toFixed(8) : '--';
 }
 
-function calcWeightedFundingAverages(history) {
+function buildWeightedAverageSeries(history) {
     let posSum = 0;
     let posCount = 0;
     let negSum = 0;
     let negCount = 0;
+    const positiveSeries = [];
+    const negativeSeries = [];
+    const pointStats = new Map();
+
     for (const bar of (history || [])) {
         const rate = bar?.close;
         if (typeof rate !== 'number' || !Number.isFinite(rate)) continue;
@@ -119,13 +123,32 @@ function calcWeightedFundingAverages(history) {
             negSum += rate;
             negCount++;
         }
+        const positiveAvg = posCount > 0 ? posSum / posCount : null;
+        const negativeAvg = negCount > 0 ? negSum / negCount : null;
+        if (positiveAvg !== null) positiveSeries.push([bar.time, positiveAvg * 100]);
+        if (negativeAvg !== null) negativeSeries.push([bar.time, negativeAvg * 100]);
+        pointStats.set(bar.time, {
+            positiveAvg,
+            positiveCount: posCount,
+            negativeAvg,
+            negativeCount: negCount
+        });
     }
+
     return {
+        positiveSeries,
+        negativeSeries,
+        pointStats,
         positiveAvg: posCount > 0 ? posSum / posCount : null,
         positiveCount: posCount,
         negativeAvg: negCount > 0 ? negSum / negCount : null,
         negativeCount: negCount
     };
+}
+
+function calcWeightedFundingAverages(history) {
+    const { positiveAvg, positiveCount, negativeAvg, negativeCount } = buildWeightedAverageSeries(history);
+    return { positiveAvg, positiveCount, negativeAvg, negativeCount };
 }
 
 function setWeightedInterval(interval) {
@@ -137,66 +160,78 @@ function setWeightedInterval(interval) {
 
 function getWeightedChartOption(history) {
     const points = history.map(bar => [bar.time, bar.close * 100]);
-    const averages = calcWeightedFundingAverages(history);
+    const averages = buildWeightedAverageSeries(history);
     const option = getChartOption(points, '持仓加权费率 close', 'mmdd');
     // CoinGlass-style numbers are percentage points, NOT the raw decimal used by other charts.
-    option.grid = { left: '2%', right: '2%', bottom: '8%', top: '14%', containLabel: true };
+    option.grid = { left: '2%', right: '2%', bottom: '6%', top: '14%', containLabel: true };
     option.yAxis.name = '费率数值（百分比口径）';
     option.yAxis.axisLabel.formatter = value => Number(value).toFixed(6);
-    option.series = [option.series[0]];
-    option.series[0].large = false;
-    const markLineData = [];
-    if (averages.positiveAvg !== null) {
-        markLineData.push({
-            name: '正费率均值',
-            yAxis: averages.positiveAvg * 100,
-            lineStyle: { color: '#10b981', type: 'dashed', width: 2 },
-            label: {
-                show: true,
-                position: 'insideEndTop',
-                formatter: `正费率均值 ${weightedNumber(averages.positiveAvg)} (${averages.positiveCount}根)`,
-                color: '#10b981',
-                backgroundColor: 'rgba(9, 11, 17, 0.85)',
-                padding: [2, 6],
-                borderRadius: 4,
-                fontSize: 11
-            }
+
+    const barSeries = option.series[0];
+    barSeries.large = false;
+    const series = [barSeries];
+    const legendData = [barSeries.name];
+
+    if (averages.positiveSeries.length) {
+        legendData.push('正费率均值曲线');
+        series.push({
+            name: '正费率均值曲线',
+            data: averages.positiveSeries,
+            type: 'line',
+            smooth: false,
+            showSymbol: averages.positiveSeries.length === 1,
+            symbol: 'circle',
+            symbolSize: 6,
+            z: 5,
+            itemStyle: { color: '#4ade80' },
+            lineStyle: { width: 2, color: '#4ade80' }
         });
     }
-    if (averages.negativeAvg !== null) {
-        markLineData.push({
-            name: '负费率均值',
-            yAxis: averages.negativeAvg * 100,
-            lineStyle: { color: '#ef4444', type: 'dashed', width: 2 },
-            label: {
-                show: true,
-                position: 'insideEndBottom',
-                formatter: `负费率均值 ${weightedNumber(averages.negativeAvg)} (${averages.negativeCount}根)`,
-                color: '#ef4444',
-                backgroundColor: 'rgba(9, 11, 17, 0.85)',
-                padding: [2, 6],
-                borderRadius: 4,
-                fontSize: 11
-            }
+    if (averages.negativeSeries.length) {
+        legendData.push('负费率均值曲线');
+        series.push({
+            name: '负费率均值曲线',
+            data: averages.negativeSeries,
+            type: 'line',
+            smooth: false,
+            showSymbol: averages.negativeSeries.length === 1,
+            symbol: 'circle',
+            symbolSize: 6,
+            z: 5,
+            itemStyle: { color: '#fb7185' },
+            lineStyle: { width: 2, color: '#fb7185' }
         });
     }
-    if (markLineData.length) {
-        option.series[0].markLine = {
-            symbol: ['none', 'none'],
-            silent: true,
-            data: markLineData
-        };
-    }
+
+    option.legend = {
+        top: 0,
+        right: '2%',
+        data: legendData,
+        textStyle: { color: '#94a3b8', fontSize: 12 },
+        itemWidth: 16,
+        itemHeight: 8
+    };
+    option.series = series;
     option.animation = false;
     option.tooltip.formatter = params => {
-        const point = params[0]?.value;
-        const bar = history.find(item => item.time === point?.[0]);
+        const list = Array.isArray(params) ? params : [params];
+        const ts = list.find(item => Array.isArray(item?.value))?.value?.[0];
+        const bar = history.find(item => item.time === ts);
         if (!bar) return '';
         const start = fmtUtc8DateTime(bar.time, false);
         const last = fmtUtc8DateTime(bar.lastSampleAt, true);
+        const stat = averages.pointStats.get(bar.time);
+        const avgLines = [];
+        if (stat && stat.positiveAvg !== null) {
+            avgLines.push(`<span style="color:#4ade80">●</span> 正费率均值: <b style="color:#4ade80">${weightedNumber(stat.positiveAvg)}</b> (${stat.positiveCount}根)`);
+        }
+        if (stat && stat.negativeAvg !== null) {
+            avgLines.push(`<span style="color:#fb7185">●</span> 负费率均值: <b style="color:#fb7185">${weightedNumber(stat.negativeAvg)}</b> (${stat.negativeCount}根)`);
+        }
         return `${start} (东八区)<br/>加权 close: <b>${weightedNumber(bar.close)}</b>` +
             `<br/>百分比: ${fmtPct(bar.close)}<br/>原始小数: ${fmtRateNumber(bar.close)}` +
             `<br/>O / H / L: ${weightedNumber(bar.open)} / ${weightedNumber(bar.high)} / ${weightedNumber(bar.low)}` +
+            (avgLines.length ? `<br/>${avgLines.join('<br/>')}` : '') +
             `<br/>实际采样: ${bar.samples} 次<br/>最后采样: ${last} (东八区)`;
     };
     return option;

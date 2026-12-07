@@ -272,18 +272,18 @@ button:disabled {
     content: '';
     display: inline-block;
     width: 14px;
-    border-top: 2px dashed currentColor;
+    border-top: 2px solid currentColor;
     flex-shrink: 0;
 }
 
 .weighted-avg-item.positive {
-    color: #10b981;
-    border-color: rgba(16, 185, 129, 0.3);
+    color: #4ade80;
+    border-color: rgba(74, 222, 128, 0.35);
 }
 
 .weighted-avg-item.negative {
-    color: #ef4444;
-    border-color: rgba(239, 68, 68, 0.3);
+    color: #fb7185;
+    border-color: rgba(251, 113, 133, 0.35);
 }
 
 .weighted-avg-item.empty {

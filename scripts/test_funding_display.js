@@ -30,7 +30,7 @@ function harness() {
         fetch: async () => { throw new Error('Network disabled in display tests'); }
     };
     const source = fs.readFileSync(path.join(root, 'public/script.js'), 'utf8');
-    vm.runInNewContext(source + '\nmodule.exports = { fmtRateNumber, fmtPct, toTimeSeries, getChartOption, renderRateValue, updateSettledHistoryHint, renderChartIfChanged, weightedNumber, calcWeightedFundingAverages, fmtUtc8DateTime, fmtUtc8Time, fmtUtc8Axis, getWeightedChartOption, renderWeightedFunding, setWeightedInterval };', sandbox);
+    vm.runInNewContext(source + '\nmodule.exports = { fmtRateNumber, fmtPct, toTimeSeries, getChartOption, renderRateValue, updateSettledHistoryHint, renderChartIfChanged, weightedNumber, buildWeightedAverageSeries, calcWeightedFundingAverages, fmtUtc8DateTime, fmtUtc8Time, fmtUtc8Axis, getWeightedChartOption, renderWeightedFunding, setWeightedInterval };', sandbox);
     return { ...sandbox.module.exports, elements, instances };
 }
 
@@ -135,15 +135,20 @@ test('三家旧历史保留提示，不把旧口径加入新的四家close图表
     assert.ok(Math.abs(h.instances.chartWeightedFunding.options[0].series[0].data[0][1] - 0.0097) < 1e-15);
 });
 
-test('加权图仅绘制真实close柱，保持百分比数值口径且不平滑插值', () => {
+test('加权图绘制真实close柱与非平滑均值曲线，保持百分比数值口径', () => {
     const h = harness();
     const data = weightedFixture();
     const option = h.getWeightedChartOption(data.history8h);
-    assert.equal(option.series.length, 1);
+    assert.equal(option.series.length, 2);
     assert.equal(option.series[0].type, 'bar');
     assert.ok(Math.abs(option.series[0].data[0][1] - 0.0097) < 1e-15);
+    assert.equal(option.series[1].name, '正费率均值曲线');
+    assert.equal(option.series[1].type, 'line');
+    assert.equal(option.series[1].smooth, false);
+    assert.ok(Math.abs(option.series[1].data[0][1] - 0.0097) < 1e-15);
     const tooltip = option.tooltip.formatter([{ value: option.series[0].data[0] }]);
     assert.match(tooltip, /0\.00970000/);
+    assert.match(tooltip, /正费率均值.*0\.00970000.*\(1根\)/);
     assert.match(tooltip, /实际采样: 2 次/);
 });
 
@@ -169,7 +174,7 @@ test('聚合失败显示具体原因且错误文案作为纯文本渲染', () =>
     assert.match(status, /非实时/);
 });
 
-test('加权图8小时和1小时分别计算正负费率平均线，零值不混入且缺失侧不补零', () => {
+test('加权图8小时和1小时分别绘制正负费率均值曲线，零值不混入且缺失侧不补零', () => {
     const h = harness();
     const base = Date.UTC(2026, 0, 1, 0, 0, 0);
     const bar = (offsetH, close) => ({
@@ -182,21 +187,38 @@ test('加权图8小时和1小时分别计算正负费率平均线，零值不混
 
     h.renderWeightedFunding(data);
     const opt8h = h.instances.chartWeightedFunding.options[0];
-    const lines8h = opt8h.series[0].markLine.data;
-    assert.equal(lines8h.length, 2);
-    const pos8h = lines8h.find(item => item.name === '正费率均值');
-    const neg8h = lines8h.find(item => item.name === '负费率均值');
-    assert.ok(Math.abs(pos8h.yAxis - 0.02) < 1e-12);
-    assert.ok(Math.abs(neg8h.yAxis - (-0.03)) < 1e-12);
+    assert.equal(opt8h.series[0].markLine, undefined);
+    const pos8h = opt8h.series.find(item => item.name === '正费率均值曲线');
+    const neg8h = opt8h.series.find(item => item.name === '负费率均值曲线');
+    assert.ok(pos8h && neg8h);
+    assert.equal(pos8h.smooth, false);
+    assert.equal(neg8h.smooth, false);
+    // 5根柱子: 正均值依次 0.01 -> 0.02 -> 0.02(0值不变) -> 0.02 -> 0.02
+    assert.equal(pos8h.data.length, 5);
+    assert.ok(Math.abs(pos8h.data[0][1] - 0.01) < 1e-12);
+    assert.ok(Math.abs(pos8h.data[1][1] - 0.02) < 1e-12);
+    assert.ok(Math.abs(pos8h.data[4][1] - 0.02) < 1e-12);
+    // 负均值从第4根柱子(offsetH=24)才开始，前3根不补零: -0.02 -> -0.03
+    assert.equal(neg8h.data.length, 2);
+    assert.equal(neg8h.data[0][0], base + 24 * 3600000);
+    assert.ok(Math.abs(neg8h.data[0][1] - (-0.02)) < 1e-12);
+    assert.ok(Math.abs(neg8h.data[1][1] - (-0.03)) < 1e-12);
     assert.match(h.elements.get('weightedFundingAverages').innerHTML, /正费率均值 \(8小时\): 0\.02000000 \(2根\)/);
     assert.match(h.elements.get('weightedFundingAverages').innerHTML, /负费率均值 \(8小时\): -0\.03000000 \(2根\)/);
 
+    const tipLast = opt8h.tooltip.formatter([{ value: [base + 32 * 3600000, -0.04] }]);
+    assert.match(tipLast, /正费率均值.*0\.02000000.*\(2根\)/);
+    assert.match(tipLast, /负费率均值.*-0\.03000000.*\(2根\)/);
+
     h.setWeightedInterval('1h');
     const opt1h = h.instances.chartWeightedFunding.options[1];
-    const lines1h = opt1h.series[0].markLine.data;
-    assert.equal(lines1h.length, 1);
-    assert.equal(lines1h[0].name, '正费率均值');
-    assert.ok(Math.abs(lines1h[0].yAxis - 0.01) < 1e-12);
+    const pos1h = opt1h.series.find(item => item.name === '正费率均值曲线');
+    const neg1h = opt1h.series.find(item => item.name === '负费率均值曲线');
+    assert.ok(pos1h);
+    assert.equal(neg1h, undefined);
+    assert.equal(pos1h.data.length, 2);
+    assert.ok(Math.abs(pos1h.data[0][1] - 0.008) < 1e-12);
+    assert.ok(Math.abs(pos1h.data[1][1] - 0.01) < 1e-12);
     assert.match(h.elements.get('weightedFundingAverages').innerHTML, /正费率均值 \(1小时\): 0\.01000000 \(2根\)/);
     assert.match(h.elements.get('weightedFundingAverages').innerHTML, /负费率均值 \(1小时\): 暂无/);
 });
