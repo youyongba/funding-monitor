@@ -5,12 +5,42 @@ const axios = require('axios');
 const { httpAgent, httpsAgent } = require('./lib/httpAgents');
 const { computeMACD, computeRSI } = require('./indicators/macdRsi');
 const { enhance: enhanceRegime } = require('./regime/enhancedJudge');
+const { DEFAULT_SYMBOL, resolveSymbol } = require('./lib/symbols');
 const router = express.Router();
 const BINANCE_FAPI = 'https://fapi.binance.com';
-const SYMBOL = 'BTCUSDT', INTERVAL = '1h', INTERVAL_15M = '15m', LIMIT = 500, CHART_TAIL = 50;
+const SYMBOL = DEFAULT_SYMBOL, INTERVAL = '1h', INTERVAL_15M = '15m', LIMIT = 500, CHART_TAIL = 50;
 const TIMEOUT = Number(process.env.BINANCE_TIMEOUT_MS || 10000);
 const REFRESH_MS = 5 * 60 * 1000;
-let cache = { updatedAt: 0, klines: [], indicators: null, regime: null, tradePlan: null, m15: null, error: null };
+
+function createEmptyCache(symbol) {
+  return {
+    symbol,
+    updatedAt: 0,
+    klines: [],
+    indicators: null,
+    regime: null,
+    tradePlan: null,
+    m15: null,
+    error: null,
+    isRefreshing: false,
+    lastRefreshStartedAt: 0,
+    activeRefresh: null
+  };
+}
+
+const symbolCaches = new Map();
+function getSymbolCache(symbolInput = SYMBOL) {
+  const sym = resolveSymbol(symbolInput || SYMBOL);
+  if (!sym) return null;
+  let entry = symbolCaches.get(sym.symbol);
+  if (!entry) {
+    entry = createEmptyCache(sym.symbol);
+    symbolCaches.set(sym.symbol, entry);
+  }
+  return entry;
+}
+
+let cache = getSymbolCache(SYMBOL);
 const mean = arr => arr.reduce((a, b) => a + b, 0) / arr.length;
 function wilderSmooth(values, period) {
   const out = new Array(values.length).fill(null);
@@ -276,10 +306,10 @@ function buildTradePlan(ind, regime, klines) {
   };
 }
 
-async function fetchKlines(interval = INTERVAL, limit = LIMIT) {
+async function fetchKlines(interval = INTERVAL, limit = LIMIT, symbol = SYMBOL) {
   const url = `${BINANCE_FAPI}/fapi/v1/klines`;
   const { data } = await axios.get(url, {
-    params: { symbol: SYMBOL, interval, limit },
+    params: { symbol, interval, limit },
     timeout: TIMEOUT,
     httpAgent, httpsAgent,
   });
@@ -303,146 +333,167 @@ function compute15mIndicators(klines15) {
   };
 }
 
-// 重入守卫: 防止上一轮 refresh 还没回(币安 fapi 慢响应), setInterval
-// 5min 又触发新一轮 → klines/indicators 在堆里堆积 → GC 风暴 → CPU 100%.
-// 这是排查时定位的 P1 元凶之一.
-let _isRefreshing = false;
-let _lastRefreshStartedAt = 0;
-
-async function refresh() {
-  if (_isRefreshing) {
-    const ageSec = Math.round((Date.now() - _lastRefreshStartedAt) / 1000);
-    console.warn(`[regime] 上一轮 refresh 还在跑 (${ageSec}s), 跳过本轮以防堆积`);
-    return;
+async function refresh(symbolInput = SYMBOL) {
+  const entry = getSymbolCache(symbolInput);
+  if (!entry) throw new Error(`无效币种: ${symbolInput}`);
+  if (entry.isRefreshing) {
+    const ageSec = Math.round((Date.now() - entry.lastRefreshStartedAt) / 1000);
+    console.warn(`[regime][${entry.symbol}] 上一轮 refresh 还在跑 (${ageSec}s), 跳过本轮以防堆积`);
+    return entry.activeRefresh;
   }
-  _isRefreshing = true;
-  _lastRefreshStartedAt = Date.now();
-  try {
-    // 1h 主周期 + 15m 辅助周期并行拉取；15m 失败只降级（不影响 1h 主流程）
-    const [klines, klines15] = await Promise.all([
-      fetchKlines(INTERVAL, LIMIT),
-      fetchKlines(INTERVAL_15M, LIMIT).catch(e => {
-        console.error('[regime] 15m K线拉取失败(本轮跳过 15m 信号):', e.message);
-        return null;
-      }),
-    ]);
-    const h = klines.map(k => k.high);
-    const l = klines.map(k => k.low);
-    const c = klines.map(k => k.close);
+  entry.isRefreshing = true;
+  entry.lastRefreshStartedAt = Date.now();
+  const run = (async () => {
+    try {
+      // 1h 主周期 + 15m 辅助周期并行拉取；15m 失败只降级（不影响 1h 主流程）
+      const [klines, klines15] = await Promise.all([
+        fetchKlines(INTERVAL, LIMIT, entry.symbol),
+        fetchKlines(INTERVAL_15M, LIMIT, entry.symbol).catch(e => {
+          console.error(`[regime][${entry.symbol}] 15m K线拉取失败(本轮跳过 15m 信号):`, e.message);
+          return null;
+        }),
+      ]);
+      const h = klines.map(k => k.high);
+      const l = klines.map(k => k.low);
+      const c = klines.map(k => k.close);
 
-    const atr = computeATR(h, l, c, 14);
-    const { adx, plusDI, minusDI } = computeADX(h, l, c, 14);
-    const hv = computeHV(c, 24);
-    const roc = computeROC(c, 14);
-    const slope = computeSlope(c, 14);
+      const atr = computeATR(h, l, c, 14);
+      const { adx, plusDI, minusDI } = computeADX(h, l, c, 14);
+      const hv = computeHV(c, 24);
+      const roc = computeROC(c, 14);
+      const slope = computeSlope(c, 14);
 
-    // 新增：MACD(12,26,9) 与 RSI(14)
-    const { macd, signal, hist } = computeMACD(c, { fast: 12, slow: 26, signal: 9 });
-    const rsi = computeRSI(c, 14);
+      // 新增：MACD(12,26,9) 与 RSI(14)
+      const { macd, signal, hist } = computeMACD(c, { fast: 12, slow: 26, signal: 9 });
+      const rsi = computeRSI(c, 14);
 
-    const indicators = { atr, adx, plusDI, minusDI, hv, roc, slope, macd, signal, hist, rsi };
-    const baseRegime = judgeRegime(indicators);
+      const indicators = { atr, adx, plusDI, minusDI, hv, roc, slope, macd, signal, hist, rsi };
+      const baseRegime = judgeRegime(indicators);
 
-    // 增强 Regime：融合 MACD/RSI，产出细分状态 + 方向 + 置信度 + 风险提示
-    const lastIdx = klines.length - 1;
-    const enhanced = enhanceRegime(baseRegime, {
-      adx: adx[lastIdx],
-      plusDI: plusDI[lastIdx],
-      minusDI: minusDI[lastIdx],
-      hv: hv[lastIdx],
-      macd: macd[lastIdx],
-      signal: signal[lastIdx],
-      hist: hist[lastIdx],
-      rsi: rsi[lastIdx],
-      close: c[lastIdx],
-      histSeries: hist,
-    });
+      // 增强 Regime：融合 MACD/RSI，产出细分状态 + 方向 + 置信度 + 风险提示
+      const lastIdx = klines.length - 1;
+      const enhanced = enhanceRegime(baseRegime, {
+        adx: adx[lastIdx],
+        plusDI: plusDI[lastIdx],
+        minusDI: minusDI[lastIdx],
+        hv: hv[lastIdx],
+        macd: macd[lastIdx],
+        signal: signal[lastIdx],
+        hist: hist[lastIdx],
+        rsi: rsi[lastIdx],
+        close: c[lastIdx],
+        histSeries: hist,
+      });
 
-    const tradePlan = buildTradePlan(indicators, enhanced, klines);
+      const tradePlan = buildTradePlan(indicators, enhanced, klines);
 
-    // 15 分钟辅助指标（RSI / MACD）
-    const m15 = compute15mIndicators(klines15);
+      // 15 分钟辅助指标（RSI / MACD）
+      const m15 = compute15mIndicators(klines15);
 
-    const prevRegime = cache.regime;
-    cache = {
-      updatedAt: Date.now(),
-      klines,
-      indicators,
-      regime: enhanced,
-      tradePlan,
-      m15,
-      error: null,
-    };
-    console.log(
-      `[regime] refreshed @ ${new Date().toISOString()} -> ${enhanced.label}/${enhanced.subLabel} ` +
-      `(dir=${enhanced.direction}, conf=${enhanced.confidenceLabel}) | plan: ${tradePlan.action}`
-    );
-  } catch (err) {
-    cache.error = err.message;
-    console.error('[regime] refresh failed:', err.message);
-  } finally {
-    _isRefreshing = false;
-  }
+      entry.updatedAt = Date.now();
+      entry.klines = klines;
+      entry.indicators = indicators;
+      entry.regime = enhanced;
+      entry.tradePlan = tradePlan;
+      entry.m15 = m15;
+      entry.error = null;
+      if (entry.symbol === SYMBOL) cache = entry;
+      console.log(
+        `[regime][${entry.symbol}] refreshed @ ${new Date().toISOString()} -> ${enhanced.label}/${enhanced.subLabel} ` +
+        `(dir=${enhanced.direction}, conf=${enhanced.confidenceLabel}) | plan: ${tradePlan.action}`
+      );
+    } catch (err) {
+      entry.error = err.response?.data?.msg || err.message;
+      console.error(`[regime][${entry.symbol}] refresh failed:`, entry.error);
+    } finally {
+      entry.isRefreshing = false;
+      entry.activeRefresh = null;
+    }
+    return entry;
+  })();
+  entry.activeRefresh = run;
+  return run;
 }
 
-router.get('/status', (req, res) => {
-  if (!cache.indicators) {
-    return res.status(503).json({ ok: false, error: cache.error || 'warming up' });
+async function ensureSymbolReady(symbolInput = SYMBOL) {
+  const entry = getSymbolCache(symbolInput);
+  if (!entry) return null;
+  if (!entry.indicators || Date.now() - entry.updatedAt > REFRESH_MS) {
+    await refresh(entry.symbol);
+  }
+  return entry;
+}
+
+router.get('/status', async (req, res) => {
+  const entry = await ensureSymbolReady(req.query.symbol || SYMBOL);
+  if (!entry) {
+    return res.status(400).json({ ok: false, error: `无效币种: ${req.query.symbol}` });
+  }
+  if (!entry.indicators) {
+    return res.status(503).json({ ok: false, symbol: entry.symbol, error: entry.error || 'warming up' });
   }
   res.json({
     ok: true,
-    symbol: SYMBOL,
+    symbol: entry.symbol,
     interval: INTERVAL,
-    updatedAt: cache.updatedAt,
-    regime: cache.regime,
-    tradePlan: cache.tradePlan,
+    updatedAt: entry.updatedAt,
+    regime: entry.regime,
+    tradePlan: entry.tradePlan,
     // 15 分钟辅助指标最新值（拉取失败时为 null）
-    m15: cache.m15 ? {
-      rsi: cache.m15.rsi[cache.m15.rsi.length - 1],
-      macdHist: cache.m15.hist[cache.m15.hist.length - 1],
-      lastClose: cache.m15.lastClose,
-      lastTime: cache.m15.lastTime,
+    m15: entry.m15 ? {
+      rsi: entry.m15.rsi[entry.m15.rsi.length - 1],
+      macdHist: entry.m15.hist[entry.m15.hist.length - 1],
+      lastClose: entry.m15.lastClose,
+      lastTime: entry.m15.lastTime,
     } : null,
   });
 });
 
-router.get('/data', (req, res) => {
-  if (!cache.indicators) {
-    return res.status(503).json({ ok: false, error: cache.error || 'warming up' });
+router.get('/data', async (req, res) => {
+  const entry = await ensureSymbolReady(req.query.symbol || SYMBOL);
+  if (!entry) {
+    return res.status(400).json({ ok: false, error: `无效币种: ${req.query.symbol}` });
+  }
+  if (!entry.indicators) {
+    return res.status(503).json({ ok: false, symbol: entry.symbol, error: entry.error || 'warming up' });
   }
   res.json({
     ok: true,
-    symbol: SYMBOL,
+    symbol: entry.symbol,
     interval: INTERVAL,
-    updatedAt: cache.updatedAt,
-    regime: cache.regime,
-    klines: cache.klines,
-    indicators: cache.indicators,
+    updatedAt: entry.updatedAt,
+    regime: entry.regime,
+    klines: entry.klines,
+    indicators: entry.indicators,
   });
 });
 
 // 前端面板专用接口：裁剪到最近 N 根, 字段名按图表习惯压缩
-router.get('/snapshot', (req, res) => {
-  if (!cache.indicators) {
-    return res.status(503).json({ ok: false, error: cache.error || 'warming up' });
+router.get('/snapshot', async (req, res) => {
+  const entry = await ensureSymbolReady(req.query.symbol || SYMBOL);
+  if (!entry) {
+    return res.status(400).json({ ok: false, error: `无效币种: ${req.query.symbol}` });
   }
-  const tail = Math.min(parseInt(req.query.tail, 10) || 168, cache.klines.length);
-  const start = cache.klines.length - tail;
+  if (!entry.indicators) {
+    return res.status(503).json({ ok: false, symbol: entry.symbol, error: entry.error || 'warming up' });
+  }
+  const tail = Math.min(parseInt(req.query.tail, 10) || 168, entry.klines.length);
+  const start = entry.klines.length - tail;
   const slice = (a) => a.slice(start);
-  const klines = slice(cache.klines);
-  const ind = cache.indicators;
+  const klines = slice(entry.klines);
+  const ind = entry.indicators;
   const last = klines.length - 1;
-  const lastFullIdx = cache.klines.length - 1;
+  const lastFullIdx = entry.klines.length - 1;
 
   res.json({
     ok: true,
-    symbol: SYMBOL,
+    symbol: entry.symbol,
     interval: INTERVAL,
     refreshMs: REFRESH_MS,
-    updatedAt: cache.updatedAt,
-    error: cache.error,
-    regime: cache.regime,
-    tradePlan: cache.tradePlan,
+    updatedAt: entry.updatedAt,
+    error: entry.error,
+    regime: entry.regime,
+    tradePlan: entry.tradePlan,
     latest: {
       time: klines[last]?.time,
       close: klines[last]?.close,
@@ -477,9 +528,9 @@ router.get('/snapshot', (req, res) => {
       rsi: slice(ind.rsi || []),
     },
     // 需求 1.2 / 1.3：独立返回 MACD / RSI 最近 50 个周期的历史数据供图表单独渲染
-    macdRsi: buildMacdRsiChartSlice(cache.klines, ind, CHART_TAIL),
+    macdRsi: buildMacdRsiChartSlice(entry.klines, ind, CHART_TAIL),
     // 15 分钟 MACD / RSI 最近 50 根（15m 拉取失败时为 null）
-    macdRsi15: buildM15ChartSlice(cache.m15, CHART_TAIL),
+    macdRsi15: buildM15ChartSlice(entry.m15, CHART_TAIL),
   });
 });
 

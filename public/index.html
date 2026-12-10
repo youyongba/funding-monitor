@@ -17,8 +17,24 @@
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-        <h1 style="margin: 0;">BTCUSDT 资金费率盯盘 (纯盯盘模式)</h1>
+    <div class="page-header">
+        <h1 id="pageTitle" style="margin: 0;">BTCUSDT 资金费率盯盘 (纯盯盘模式)</h1>
+        <div class="symbol-picker" id="symbolPicker">
+            <span class="symbol-picker-label">选币</span>
+            <div class="symbol-picker-box">
+                <input
+                    type="text"
+                    id="symbolSearchInput"
+                    class="symbol-search-input"
+                    value="BTCUSDT"
+                    placeholder="筛选或输入币种 (如 BTC / ETH / SOL)"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-label="选币筛选框"
+                >
+                <div class="symbol-dropdown" id="symbolDropdown" role="listbox" aria-label="可选币种"></div>
+            </div>
+        </div>
     </div>
 
     <div class="grid single">
@@ -102,15 +118,12 @@
         <div class="card chart-container">
             <div class="weighted-chart-header">
                 <h3>持仓加权平均资金费率 · close（自算版）</h3>
-                <div class="weighted-chart-controls">
-                    <button type="button" id="weightedFeishuBtn" class="weighted-notify-btn" onclick="pushWeighted1hToFeishu()">推送飞书 (1H均值)</button>
-                    <select id="weightedFundingInterval" aria-label="加权费率历史周期" onchange="setWeightedInterval(this.value)">
-                        <option value="8h">8 小时</option>
-                        <option value="1h">1 小时</option>
-                    </select>
-                </div>
+                <select id="weightedFundingInterval" aria-label="加权费率历史周期" onchange="setWeightedInterval(this.value)">
+                    <option value="8h">8 小时</option>
+                    <option value="1h">1 小时</option>
+                </select>
             </div>
-            <p class="rate-note">固定覆盖 Binance / Bybit / OKX 的 BTC USDT 永续及 Hyperliquid 的 BTC USDC 永续，按单边美元等值持仓加权，费率统一到 8 小时。数值 0.0097 表示 0.0097%，与截图显示单位一致；并非 CoinGlass 官方数据。</p>
+            <p class="rate-note" id="weightedFundingNote">固定覆盖 Binance / Bybit / OKX 的 BTC USDT 永续及 Hyperliquid 的 BTC USDC 永续，按单边美元等值持仓加权，费率统一到 8 小时。数值 0.0097 表示 0.0097%，与截图显示单位一致；并非 CoinGlass 官方数据。</p>
             <div class="weighted-source-table">
                 <table>
                     <thead><tr><th>交易所</th><th>8h 费率数值</th><th>单边持仓（美元）</th><th>权重</th></tr></thead>

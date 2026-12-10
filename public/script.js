@@ -8,6 +8,276 @@ let weightedInterval = '8h';
 let weightedFingerprint = '';
 let lastWeightedFunding = null;
 
+const SYMBOL_STORAGE_KEY = 'dp_selected_symbol_v1';
+const DEFAULT_SYMBOLS = [
+    { coin: 'BTC', symbol: 'BTCUSDT', name: '比特币' },
+    { coin: 'ETH', symbol: 'ETHUSDT', name: '以太坊' },
+    { coin: 'SOL', symbol: 'SOLUSDT', name: 'Solana' },
+    { coin: 'BNB', symbol: 'BNBUSDT', name: '币安币' },
+    { coin: 'XRP', symbol: 'XRPUSDT', name: '瑞波币' },
+    { coin: 'DOGE', symbol: 'DOGEUSDT', name: '狗狗币' },
+    { coin: 'SUI', symbol: 'SUIUSDT', name: 'Sui' },
+    { coin: 'ADA', symbol: 'ADAUSDT', name: 'Cardano' },
+    { coin: 'AVAX', symbol: 'AVAXUSDT', name: 'Avalanche' },
+    { coin: 'LINK', symbol: 'LINKUSDT', name: 'Chainlink' },
+    { coin: 'LTC', symbol: 'LTCUSDT', name: '莱特币' },
+    { coin: 'AAVE', symbol: 'AAVEUSDT', name: 'Aave' },
+    { coin: 'UNI', symbol: 'UNIUSDT', name: 'Uniswap' },
+    { coin: 'TON', symbol: 'TONUSDT', name: 'Toncoin' },
+    { coin: 'APT', symbol: 'APTUSDT', name: 'Aptos' },
+    { coin: 'ARB', symbol: 'ARBUSDT', name: 'Arbitrum' },
+    { coin: 'OP', symbol: 'OPUSDT', name: 'Optimism' },
+    { coin: 'NEAR', symbol: 'NEARUSDT', name: 'Near' },
+    { coin: 'TRX', symbol: 'TRXUSDT', name: '波场' },
+    { coin: 'HYPE', symbol: 'HYPEUSDT', name: 'Hyperliquid' }
+];
+let availableSymbols = DEFAULT_SYMBOLS.slice();
+let fetchSeq = 0;
+let dropdownOpen = false;
+let dropdownHighlightIdx = 0;
+
+function normalizeClientSymbol(input) {
+    if (input == null || input === '') return { coin: 'BTC', symbol: 'BTCUSDT' };
+    let raw = String(input).trim().toUpperCase();
+    if (!raw) return { coin: 'BTC', symbol: 'BTCUSDT' };
+    raw = raw.replace(/-USDT-SWAP$/i, '').replace(/[-/_]?USDT$/i, '');
+    if (!/^[A-Z0-9]{1,12}$/.test(raw)) return null;
+    return { coin: raw, symbol: `${raw}USDT` };
+}
+
+function getInitialSymbol() {
+    try {
+        if (typeof window !== 'undefined' && window.location?.search) {
+            const params = new URLSearchParams(window.location.search);
+            const fromUrl = normalizeClientSymbol(params.get('symbol') || params.get('coin'));
+            if (fromUrl && (params.get('symbol') || params.get('coin'))) return fromUrl.symbol;
+        }
+    } catch (_) {}
+    try {
+        const saved = localStorage.getItem(SYMBOL_STORAGE_KEY);
+        const parsed = normalizeClientSymbol(saved);
+        if (saved && parsed) return parsed.symbol;
+    } catch (_) {}
+    return 'BTCUSDT';
+}
+
+let selectedSymbol = getInitialSymbol();
+
+function getSelectedCoin() {
+    return normalizeClientSymbol(selectedSymbol)?.coin || 'BTC';
+}
+
+function formatSymbolDisplay(symbol) {
+    const info = availableSymbols.find(item => item.symbol === symbol);
+    return info && info.name ? `${info.symbol} · ${info.name}` : symbol;
+}
+
+function filterSymbolOptions(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const matches = availableSymbols.filter(item =>
+        !q ||
+        item.coin.toLowerCase().includes(q) ||
+        item.symbol.toLowerCase().includes(q) ||
+        (item.name && item.name.toLowerCase().includes(q))
+    );
+    const parsed = q ? normalizeClientSymbol(q) : null;
+    if (parsed && !matches.some(item => item.symbol === parsed.symbol)) {
+        matches.push({ coin: parsed.coin, symbol: parsed.symbol, name: '自定义币种', custom: true });
+    }
+    return matches;
+}
+
+function updateSymbolHeaders() {
+    const coin = getSelectedCoin();
+    const titleEl = document.getElementById('pageTitle');
+    if (titleEl) titleEl.textContent = `${selectedSymbol} 资金费率盯盘 (纯盯盘模式)`;
+    if (typeof document !== 'undefined') document.title = `${selectedSymbol} 资金费率盯盘`;
+    const noteEl = document.getElementById('weightedFundingNote');
+    if (noteEl) {
+        noteEl.textContent = `固定覆盖 Binance / Bybit / OKX 的 ${coin} USDT 永续及 Hyperliquid 的 ${coin} USDC 永续，按单边美元等值持仓加权，费率统一到 8 小时。数值 0.0097 表示 0.0097%，与截图显示单位一致；并非 CoinGlass 官方数据。`;
+    }
+    const input = document.getElementById('symbolSearchInput');
+    if (input && !dropdownOpen) {
+        input.value = formatSymbolDisplay(selectedSymbol);
+    }
+}
+
+function clearChartsForSymbolSwitch() {
+    weightedFingerprint = '';
+    lastWeightedFunding = null;
+    chartWeightedFunding.clear();
+    Object.keys(chartFingerprints).forEach(key => {
+        chartFingerprints[key] = '';
+        chartInstances[key].clear();
+    });
+    const macdEl = document.getElementById('macdValue');
+    if (macdEl) macdEl.textContent = '--';
+    const rsiEl = document.getElementById('rsiValue');
+    if (rsiEl) rsiEl.textContent = '--';
+    const priceEl = document.getElementById('currentPrice');
+    if (priceEl) priceEl.textContent = '--';
+    const hintEl = document.getElementById('statusHint');
+    if (hintEl) hintEl.textContent = `正在加载 ${selectedSymbol} 数据...`;
+}
+
+function closeSymbolDropdown(restoreInput = true) {
+    dropdownOpen = false;
+    const dropdown = document.getElementById('symbolDropdown');
+    if (dropdown?.classList) dropdown.classList.remove('open');
+    if (restoreInput) {
+        const input = document.getElementById('symbolSearchInput');
+        if (input) input.value = formatSymbolDisplay(selectedSymbol);
+    }
+}
+
+function renderSymbolDropdown(query = '') {
+    const dropdown = document.getElementById('symbolDropdown');
+    if (!dropdown) return;
+    const options = filterSymbolOptions(query);
+    if (!options.length) {
+        dropdown.innerHTML = '<div class="symbol-option-empty">未匹配到合法币种，请输入字母或数字代码 (如 ETH / SOL)</div>';
+        dropdownHighlightIdx = -1;
+        return;
+    }
+    if (dropdownHighlightIdx < 0 || dropdownHighlightIdx >= options.length) {
+        dropdownHighlightIdx = 0;
+    }
+    dropdown.innerHTML = options.map((item, idx) => {
+        const classes = ['symbol-option'];
+        if (item.symbol === selectedSymbol) classes.push('active');
+        if (idx === dropdownHighlightIdx) classes.push('highlighted');
+        const label = item.custom ? `切换到 ${item.symbol}` : (item.name || item.coin);
+        return `<div class="${classes.join(' ')}" role="option" data-symbol="${escapeHtml(item.symbol)}" onmousedown="event.preventDefault(); selectSymbol('${escapeHtml(item.symbol)}')">` +
+            `<span class="symbol-option-code">${escapeHtml(item.symbol)}</span>` +
+            `<span class="symbol-option-name">${escapeHtml(label)}</span>` +
+            `</div>`;
+    }).join('');
+}
+
+function selectSymbol(symbolInput) {
+    const parsed = normalizeClientSymbol(symbolInput);
+    if (!parsed) return false;
+    const changed = parsed.symbol !== selectedSymbol;
+    selectedSymbol = parsed.symbol;
+    if (!availableSymbols.some(item => item.symbol === parsed.symbol)) {
+        availableSymbols.push({ coin: parsed.coin, symbol: parsed.symbol, name: '' });
+    }
+    try { localStorage.setItem(SYMBOL_STORAGE_KEY, selectedSymbol); } catch (_) {}
+    try {
+        if (typeof window !== 'undefined' && window.history?.replaceState && window.location) {
+            const url = new URL(window.location.href);
+            if (selectedSymbol === 'BTCUSDT') url.searchParams.delete('symbol');
+            else url.searchParams.set('symbol', selectedSymbol);
+            window.history.replaceState(null, '', url.toString());
+        }
+    } catch (_) {}
+    closeSymbolDropdown(true);
+    updateSymbolHeaders();
+    if (changed) {
+        clearChartsForSymbolSwitch();
+        void fetchStatus();
+    }
+    return true;
+}
+
+async function loadAvailableSymbols() {
+    try {
+        const res = await fetch('/api/symbols');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (Array.isArray(data.symbols) && data.symbols.length) {
+            const map = new Map(data.symbols.map(item => [item.symbol, item]));
+            const current = normalizeClientSymbol(selectedSymbol);
+            if (current && !map.has(current.symbol)) {
+                map.set(current.symbol, { coin: current.coin, symbol: current.symbol, name: '' });
+            }
+            availableSymbols = [...map.values()];
+            updateSymbolHeaders();
+            if (dropdownOpen) {
+                const input = document.getElementById('symbolSearchInput');
+                renderSymbolDropdown(input ? input.value : '');
+            }
+        }
+    } catch (_) {}
+}
+
+function initSymbolPicker() {
+    const input = document.getElementById('symbolSearchInput');
+    const dropdown = document.getElementById('symbolDropdown');
+    const picker = document.getElementById('symbolPicker');
+    updateSymbolHeaders();
+    if (!input || !dropdown || typeof input.addEventListener !== 'function') return;
+
+    const openDropdown = (filterText = '') => {
+        dropdownOpen = true;
+        dropdownHighlightIdx = 0;
+        renderSymbolDropdown(filterText);
+        dropdown.classList?.add('open');
+    };
+
+    input.addEventListener('focus', () => {
+        input.value = '';
+        openDropdown('');
+    });
+
+    input.addEventListener('click', () => {
+        if (!dropdownOpen) {
+            input.value = '';
+            openDropdown('');
+        }
+    });
+
+    input.addEventListener('input', () => {
+        openDropdown(input.value);
+    });
+
+    input.addEventListener('keydown', (e) => {
+        if (!dropdownOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+            openDropdown(input.value);
+            return;
+        }
+        const options = filterSymbolOptions(input.value);
+        if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            if (options.length) {
+                dropdownHighlightIdx = (dropdownHighlightIdx + 1) % options.length;
+                renderSymbolDropdown(input.value);
+            }
+        } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            if (options.length) {
+                dropdownHighlightIdx = (dropdownHighlightIdx - 1 + options.length) % options.length;
+                renderSymbolDropdown(input.value);
+            }
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            const chosen = options[dropdownHighlightIdx] || options[0];
+            if (chosen) {
+                selectSymbol(chosen.symbol);
+                input.blur?.();
+            }
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            closeSymbolDropdown(true);
+            input.blur?.();
+        }
+    });
+
+    input.addEventListener('blur', () => {
+        setTimeout(() => {
+            if (dropdownOpen) closeSymbolDropdown(true);
+        }, 120);
+    });
+
+    if (typeof document.addEventListener === 'function' && picker) {
+        document.addEventListener('mousedown', (e) => {
+            if (dropdownOpen && !picker.contains?.(e.target)) {
+                closeSymbolDropdown(true);
+            }
+        });
+    }
+}
+
 window.addEventListener('resize', () => {
     chart8h.resize();
     chart1h.resize();
@@ -366,16 +636,27 @@ function getChartOption(timeSeries, seriesName, xAxisFormat /* 'mmdd' | 'hhmm' *
 }
 
 async function fetchStatus() {
+    const seq = ++fetchSeq;
+    const reqSymbol = selectedSymbol;
+    const qs = `?symbol=${encodeURIComponent(reqSymbol)}`;
     let data;
     try {
-        const res = await fetch('/api/status');
+        const res = await fetch(`/api/status${qs}`);
         data = await res.json();
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     } catch (e) {
-        document.getElementById('statusHint').textContent = '⚠️ 状态接口不可达';
+        if (seq !== fetchSeq) return;
+        document.getElementById('statusHint').textContent = `⚠️ ${reqSymbol} 状态接口异常: ${e.message}`;
         renderWeightedFunding(lastWeightedFunding && {
-            ...lastWeightedFunding, fresh: false, errors: [{ exchange: '后端接口', message: '连接失败' }]
+            ...lastWeightedFunding, fresh: false, errors: [{ exchange: '后端接口', message: e.message || '连接失败' }]
         });
         return;
+    }
+    if (seq !== fetchSeq) return;
+
+    const hintEl = document.getElementById('statusHint');
+    if (hintEl) {
+        hintEl.textContent = data.error ? `⚠️ ${reqSymbol} 币安行情异常: ${data.error}` : '';
     }
 
     document.getElementById('currentPrice').textContent = data.currentPrice ? data.currentPrice : '--';
@@ -422,9 +703,11 @@ async function fetchStatus() {
 
     // 获取并渲染 MACD 和 RSI
     try {
-        const resRegime = await fetch('/api/regime/snapshot?tail=1');
+        const resRegime = await fetch(`/api/regime/snapshot?tail=1&symbol=${encodeURIComponent(reqSymbol)}`);
+        if (seq !== fetchSeq) return;
         if (resRegime.ok) {
             const regimeData = await resRegime.json();
+            if (seq !== fetchSeq) return;
             if (regimeData.latest) {
                 const l = regimeData.latest;
                 const macdStr = l.macd != null ? l.macd.toFixed(3) : '--';
@@ -449,16 +732,22 @@ async function fetchStatus() {
                     rsiEl.innerHTML = `<span style="color:${rsiColor}">${rsiStr}</span>`;
                 }
             }
+        } else {
+            const macdEl = document.getElementById('macdValue');
+            if (macdEl) macdEl.textContent = '--';
+            const rsiEl = document.getElementById('rsiValue');
+            if (rsiEl) rsiEl.textContent = '--';
         }
     } catch (e) {
         console.warn('获取 regime 数据失败:', e);
     }
 
-    renderChartIfChanged('chart8h', data.historyData, '8H资金费率', 'mmdd');
-    renderChartIfChanged('chart1h', data.realTimeHistory, '瞬时预测费率', 'hhmm');
-    renderChartIfChanged('chart1hAvg', data.rate1hHistory, '近1H均值', 'hhmm');
-    renderChartIfChanged('chartPremium', data.premiumHistory, 'premium基差', 'hhmm');
-    renderChartIfChanged('chartPremium1hAvg', data.premium1hHistory, 'premium近1H均值', 'hhmm');
+    if (seq !== fetchSeq) return;
+    renderChartIfChanged('chart8h', data.historyData, `${reqSymbol} 8H资金费率`, 'mmdd');
+    renderChartIfChanged('chart1h', data.realTimeHistory, `${reqSymbol} 瞬时预测费率`, 'hhmm');
+    renderChartIfChanged('chart1hAvg', data.rate1hHistory, `${reqSymbol} 近1H均值`, 'hhmm');
+    renderChartIfChanged('chartPremium', data.premiumHistory, `${reqSymbol} premium基差`, 'hhmm');
+    renderChartIfChanged('chartPremium1hAvg', data.premium1hHistory, `${reqSymbol} premium近1H均值`, 'hhmm');
 }
 
 // 缓存每个图表上一次渲染的数据指纹, 相同则跳过 setOption
@@ -483,7 +772,7 @@ function renderChartIfChanged(chartKey, history, seriesName, xFormat) {
 }
 
 async function resetHistory() {
-    if (!confirm('确定要清空所有历史数据吗? 图表将从零重新开始采样, 暖机需 ~15 分钟。')) return;
+    if (!confirm(`确定要清空 ${selectedSymbol} 的币安历史数据吗? 图表将从零重新开始采样, 暖机需 ~15 分钟。`)) return;
 
     const token = document.getElementById('authToken').value.trim() || getSavedToken();
     if (!token) {
@@ -493,22 +782,24 @@ async function resetHistory() {
     saveToken(token);
 
     try {
-        const res = await fetch('/api/reset', {
+        const res = await fetch(`/api/reset?symbol=${encodeURIComponent(selectedSymbol)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Auth-Token': token },
-            body: JSON.stringify({})
+            body: JSON.stringify({ symbol: selectedSymbol })
         });
         const result = await res.json();
         if (!res.ok) throw new Error(result.error || '清空失败');
-        document.getElementById('statusHint').textContent = '✅ 历史数据已清空, 图表将从零开始';
+        document.getElementById('statusHint').textContent = `✅ ${selectedSymbol} 历史数据已清空, 图表将从零开始`;
     } catch (e) {
         alert('⚠️ 清空失败: ' + e.message);
     }
     fetchStatus();
 }
 
-// 页面加载时回填保存过的 token
+// 页面加载时回填保存过的 token 与选币筛选框
 document.getElementById('authToken').value = getSavedToken();
+initSymbolPicker();
+void loadAvailableSymbols();
 
 setInterval(fetchStatus, 5000);
 fetchStatus();
@@ -526,7 +817,7 @@ async function copyCurrentData() {
         };
 
         const lines = [
-            `📊 当前计算数据:`,
+            `📊 当前计算数据 (${selectedSymbol}):`,
             `最新实时价格: ${getVal('currentPrice')}`,
             `持仓加权平均资金费率（自算8h口径）: ${getVal('weightedFundingRate')} (${getVal('weightedFundingStatus')})`,
             `🎯 近 1H 瞬时费率情绪: ${getVal('rate1hDirection')} (${getVal('rate1hDetail')})`,
@@ -565,38 +856,5 @@ async function copyCurrentData() {
         }, 2000);
     } catch (e) {
         alert('复制失败: ' + e.message);
-    }
-}
-
-async function pushWeighted1hToFeishu() {
-    const btn = document.getElementById('weightedFeishuBtn');
-    const hint = document.getElementById('statusHint');
-    if (!btn) return;
-    const originalText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '推送中...';
-    try {
-        const res = await fetch('/api/funding/weighted/notify', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: '{}'
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.ok) {
-            throw new Error(data.error || `HTTP ${res.status}`);
-        }
-        btn.textContent = '已推送飞书';
-        if (hint) {
-            hint.textContent = `已推送正/负费率均值 (1H) 到飞书 (${fmtUtc8Time(data.sentAt)} 东八区)`;
-        }
-    } catch (e) {
-        btn.textContent = '推送失败';
-        if (hint) hint.textContent = `飞书推送失败: ${e.message}`;
-        alert('飞书推送失败: ' + e.message);
-    } finally {
-        setTimeout(() => {
-            btn.disabled = false;
-            btn.textContent = originalText;
-        }, 2500);
     }
 }

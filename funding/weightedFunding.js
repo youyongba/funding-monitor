@@ -4,6 +4,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const { httpAgent, httpsAgent } = require('../lib/httpAgents');
+const { DEFAULT_SYMBOL, resolveSymbol } = require('../lib/symbols');
 
 const HOUR = 3600000;
 const UTC8_OFFSET_MS = 8 * HOUR;
@@ -151,30 +152,39 @@ async function getJson(url, body) {
     return response.data;
 }
 
-async function collectBinance(get, now) {
+function ensureSymbol(symbolInput) {
+    if (symbolInput && typeof symbolInput === 'object' && symbolInput.binanceSymbol) return symbolInput;
+    const resolved = resolveSymbol(symbolInput || DEFAULT_SYMBOL);
+    if (!resolved) throw new Error(`无效币种: ${symbolInput}`);
+    return resolved;
+}
+
+async function collectBinance(get, now, symbolInput = DEFAULT_SYMBOL) {
+    const sym = ensureSymbol(symbolInput);
     const [mark, oi, info] = await Promise.all([
-        get('https://fapi.binance.com/fapi/v1/premiumIndex?symbol=BTCUSDT'),
-        get('https://fapi.binance.com/fapi/v1/openInterest?symbol=BTCUSDT'),
+        get(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${encodeURIComponent(sym.binanceSymbol)}`),
+        get(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${encodeURIComponent(sym.binanceSymbol)}`),
         get('https://fapi.binance.com/fapi/v1/fundingInfo')
     ]);
-    if (mark.symbol !== 'BTCUSDT' || oi.symbol !== 'BTCUSDT' || !Array.isArray(info)) {
+    if (mark.symbol !== sym.binanceSymbol || oi.symbol !== sym.binanceSymbol || !Array.isArray(info)) {
         throw new Error('币安响应结构异常');
     }
-    const adjusted = info.find(item => item.symbol === 'BTCUSDT');
+    const adjusted = info.find(item => item.symbol === sym.binanceSymbol);
     const hours = adjusted ? adjusted.fundingIntervalHours : 8;
     const usd = number(oi.openInterest, '币安持仓数量', true) * number(mark.markPrice, '标记价', true);
     return row('Binance', mark.lastFundingRate, usd, hours,
         Math.min(number(mark.time, '费率时间', true), number(oi.time, '持仓时间', true)), now);
 }
 
-async function collectBybit(get, now) {
-    const response = await get('https://api.bybit.com/v5/market/tickers?category=linear&symbol=BTCUSDT');
-    const ticker = response.result?.list?.find(item => item.symbol === 'BTCUSDT');
+async function collectBybit(get, now, symbolInput = DEFAULT_SYMBOL) {
+    const sym = ensureSymbol(symbolInput);
+    const response = await get(`https://api.bybit.com/v5/market/tickers?category=linear&symbol=${encodeURIComponent(sym.bybitSymbol)}`);
+    const ticker = response.result?.list?.find(item => item.symbol === sym.bybitSymbol);
     if (response.retCode !== 0 || !ticker) throw new Error('Bybit 响应结构异常');
     let hours = ticker.fundingIntervalHour;
     if (hours == null || hours === '') {
-        const info = await get('https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=BTCUSDT');
-        const instrument = info.result?.list?.find(item => item.symbol === 'BTCUSDT');
+        const info = await get(`https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=${encodeURIComponent(sym.bybitSymbol)}`);
+        const instrument = info.result?.list?.find(item => item.symbol === sym.bybitSymbol);
         if (info.retCode !== 0 || !instrument) throw new Error('Bybit 结算周期缺失');
         hours = number(instrument.fundingInterval, '结算周期分钟', true) / 60;
     }
@@ -184,13 +194,14 @@ async function collectBybit(get, now) {
     return row('Bybit', ticker.fundingRate, usd, hours, response.time, now);
 }
 
-async function collectOkx(get, now) {
+async function collectOkx(get, now, symbolInput = DEFAULT_SYMBOL) {
+    const sym = ensureSymbol(symbolInput);
     const [funding, interest] = await Promise.all([
-        get('https://www.okx.com/api/v5/public/funding-rate?instId=BTC-USDT-SWAP'),
-        get('https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=BTC-USDT-SWAP')
+        get(`https://www.okx.com/api/v5/public/funding-rate?instId=${encodeURIComponent(sym.okxInstId)}`),
+        get(`https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId=${encodeURIComponent(sym.okxInstId)}`)
     ]);
-    const rate = funding.data?.find(item => item.instId === 'BTC-USDT-SWAP');
-    const oi = interest.data?.find(item => item.instId === 'BTC-USDT-SWAP');
+    const rate = funding.data?.find(item => item.instId === sym.okxInstId);
+    const oi = interest.data?.find(item => item.instId === sym.okxInstId);
     if (funding.code !== '0' || interest.code !== '0' || !rate || !oi) throw new Error('OKX 响应结构异常');
     const hours = (number(rate.nextFundingTime, '下一结算时间', true) -
         number(rate.fundingTime, '本期结算时间', true)) / HOUR;
@@ -219,19 +230,21 @@ function weightedAverage(sources) {
         sources: sources.map(item => ({ ...item, weight: item.openInterestUsd / totalOpenInterestUsd })) };
 }
 
-async function collectHyperliquid(get, now) {
+async function collectHyperliquid(get, now, symbolInput = DEFAULT_SYMBOL) {
+    const sym = ensureSymbol(symbolInput);
+    const coin = sym.hyperliquidCoin;
     const data = await get('https://api.hyperliquid.xyz/info', { type: 'metaAndAssetCtxs', dex: '' });
     const universe = data?.[0]?.universe;
     const contexts = data?.[1];
     if (!Array.isArray(data) || data.length !== 2 || !Array.isArray(universe) ||
         !Array.isArray(contexts) || universe.length !== contexts.length ||
-        universe.filter(asset => asset?.name === 'BTC').length !== 1) {
-        throw new Error('Hyperliquid 资产上下文结构异常或缺少BTC');
+        universe.filter(asset => asset?.name === coin).length !== 1) {
+        throw new Error(`Hyperliquid 资产上下文结构异常或缺少${coin}`);
     }
-    const index = universe.findIndex(asset => asset.name === 'BTC');
-    if (universe[index].isDelisted || !contexts[index]) throw new Error('Hyperliquid BTC市场不可用');
+    const index = universe.findIndex(asset => asset.name === coin);
+    if (universe[index].isDelisted || !contexts[index]) throw new Error(`Hyperliquid ${coin}市场不可用`);
     const context = contexts[index];
-    const usd = number(context.openInterest, 'Hyperliquid单边BTC持仓量', true) *
+    const usd = number(context.openInterest, `Hyperliquid单边${coin}持仓量`, true) *
         number(context.markPx, 'Hyperliquid标记价', true);
     return { ...row('Hyperliquid', context.funding, usd, 1, now, now), timeSource: 'request-observation' };
 }
@@ -264,13 +277,22 @@ function validBars(history, hours) {
         bar.lastSampleAt < bar.time + hours * HOUR && (!i || bar.time > history[i - 1].time));
 }
 
+const IDLE_STOP_MS = 30 * 60 * 1000;
+
 class WeightedFundingService {
     constructor(options = {}) {
+        this.symbolInfo = ensureSymbol(options.symbol || DEFAULT_SYMBOL);
         this.get = options.getJson || getJson;
         this.now = options.now || Date.now;
         this.fs = options.fs || fs;
-        this.storageFile = options.storageFile === undefined
-            ? path.join(__dirname, '..', 'data', 'weighted_funding.json') : options.storageFile;
+        if (options.storageFile === undefined) {
+            const filename = this.symbolInfo.isDefault
+                ? 'weighted_funding.json'
+                : `weighted_funding_${this.symbolInfo.coin}.json`;
+            this.storageFile = path.join(__dirname, '..', 'data', filename);
+        } else {
+            this.storageFile = options.storageFile;
+        }
         this.current = null;
         this.history8h = [];
         this.history1h = [];
@@ -278,7 +300,9 @@ class WeightedFundingService {
         this.errors = [];
         this.storageError = null;
         this.busy = false;
+        this.activePoll = null;
         this.timer = null;
+        this.lastAccessedAt = this.now();
         this.load();
     }
 
@@ -335,44 +359,59 @@ class WeightedFundingService {
     async poll() {
         if (this.busy) return this.getState();
         this.busy = true;
-        try {
-            const now = this.now();
-            const results = await Promise.allSettled([
-                collectBinance(this.get, now), collectBybit(this.get, now), collectOkx(this.get, now),
-                collectHyperliquid(this.get, now)
-            ]);
-            this.errors = results.flatMap((result, i) => result.status === 'rejected'
-                ? [{ exchange: VENUES[i], message: result.reason.message }] : []);
-            if (this.errors.length) return this.getState();
-            const average = weightedAverage(results.map(result => result.value));
-            const sample = { ...average, observedAt: this.now() };
-            if (sample.sources.some(source => sample.observedAt - source.asOf > MAX_AGE)) {
-                throw new Error('请求完成时源数据已过期');
+        const run = (async () => {
+            try {
+                const now = this.now();
+                const sym = this.symbolInfo;
+                const results = await Promise.allSettled([
+                    collectBinance(this.get, now, sym), collectBybit(this.get, now, sym),
+                    collectOkx(this.get, now, sym), collectHyperliquid(this.get, now, sym)
+                ]);
+                this.errors = results.flatMap((result, i) => result.status === 'rejected'
+                    ? [{ exchange: VENUES[i], message: result.reason.message }] : []);
+                if (this.errors.length) return this.getState();
+                const average = weightedAverage(results.map(result => result.value));
+                const sample = { ...average, observedAt: this.now() };
+                if (sample.sources.some(source => sample.observedAt - source.asOf > MAX_AGE)) {
+                    throw new Error('请求完成时源数据已过期');
+                }
+                if (this.current && sample.observedAt <= this.current.observedAt) throw new Error('采样时间倒退或重复');
+                // Validate both bucket timelines before mutating either history.
+                if ([this.history1h, this.history8h].some(history =>
+                    history.length && sample.observedAt <= history[history.length - 1].lastSampleAt)) {
+                    throw new Error('采样时间早于存档时间');
+                }
+                recordBar(this.history8h, sample, 8, 180);
+                recordBar(this.history1h, sample, 1, 240);
+                this.current = sample;
+                this.save();
+            } catch (e) {
+                this.errors = [{ exchange: 'aggregate', message: e.message }];
+            } finally {
+                this.busy = false;
+                this.activePoll = null;
             }
-            if (this.current && sample.observedAt <= this.current.observedAt) throw new Error('采样时间倒退或重复');
-            // Validate both bucket timelines before mutating either history.
-            if ([this.history1h, this.history8h].some(history =>
-                history.length && sample.observedAt <= history[history.length - 1].lastSampleAt)) {
-                throw new Error('采样时间早于存档时间');
-            }
-            recordBar(this.history8h, sample, 8, 180);
-            recordBar(this.history1h, sample, 1, 240);
-            this.current = sample;
-            this.save();
-        } catch (e) {
-            this.errors = [{ exchange: 'aggregate', message: e.message }];
-        } finally {
-            this.busy = false;
-        }
+            return this.getState();
+        })();
+        this.activePoll = run;
+        return run;
+    }
+
+    async ensurePolled() {
+        this.lastAccessedAt = this.now();
+        if (this.activePoll) return this.activePoll;
+        if (!this.current && this.errors.length === 0) return this.poll();
         return this.getState();
     }
 
     getState() {
+        this.lastAccessedAt = this.now();
         const fresh = !!this.current && this.errors.length === 0 &&
             this.now() - this.current.observedAt < MAX_AGE && this.now() >= this.current.observedAt &&
             this.current.sources.every(source => this.now() - source.asOf < MAX_AGE);
         return {
-            source: 'self-calculated', symbol: 'BTCUSDT', unit: 'decimal', normalizedHours: 8,
+            source: 'self-calculated', symbol: this.symbolInfo.symbol, coin: this.symbolInfo.coin,
+            unit: 'decimal', normalizedHours: 8,
             venues: VENUES, fresh, status: this.errors.length ? 'degraded' : fresh ? 'ready' : this.current ? 'stale' : 'loading',
             current: this.current, history8h: this.history8h, history1h: this.history1h,
             legacyHistory: this.legacyHistory,
@@ -393,8 +432,65 @@ class WeightedFundingService {
     }
 }
 
+class WeightedFundingManager {
+    constructor(options = {}) {
+        this.baseOptions = options;
+        this.services = new Map();
+        this.gcTimer = null;
+        this.getService(DEFAULT_SYMBOL);
+    }
+
+    getService(symbolInput = DEFAULT_SYMBOL) {
+        const sym = ensureSymbol(symbolInput);
+        let service = this.services.get(sym.symbol);
+        if (!service) {
+            service = new WeightedFundingService({ ...this.baseOptions, symbol: sym.symbol });
+            this.services.set(sym.symbol, service);
+        }
+        service.lastAccessedAt = service.now();
+        if (!sym.isDefault && !service.timer) {
+            service.start();
+        }
+        return service;
+    }
+
+    start() {
+        this.getService(DEFAULT_SYMBOL).start();
+        if (!this.gcTimer) {
+            this.gcTimer = setInterval(() => this.pruneIdle(), 5 * 60 * 1000);
+            this.gcTimer.unref?.();
+        }
+    }
+
+    pruneIdle() {
+        const now = Date.now();
+        for (const [, service] of this.services) {
+            if (service.symbolInfo.isDefault) continue;
+            if (service.timer && now - service.lastAccessedAt > IDLE_STOP_MS) {
+                service.stop();
+            }
+        }
+    }
+
+    async ensurePolled(symbolInput = DEFAULT_SYMBOL) {
+        const service = this.getService(symbolInput);
+        return service.ensurePolled();
+    }
+
+    getState(symbolInput = DEFAULT_SYMBOL) {
+        return this.getService(symbolInput).getState();
+    }
+
+    stop() {
+        if (this.gcTimer) clearInterval(this.gcTimer);
+        this.gcTimer = null;
+        for (const service of this.services.values()) service.stop();
+    }
+}
+
 module.exports = {
     WeightedFundingService,
+    WeightedFundingManager,
     weightedAverage,
     recordBar,
     collectBinance,

@@ -24,19 +24,23 @@ axios.get = async (input, options = {}) => {
   calls.push({ method: 'GET', url: url.href });
   if (process.env.TEST_NETWORK_FAILURE === '1') throw new Error('test upstream unavailable');
   const p = url.pathname;
+  const symbol = url.searchParams.get('symbol') || 'BTCUSDT';
+  const instId = url.searchParams.get('instId') || 'BTC-USDT-SWAP';
+  const markPrice = symbol === 'ETHUSDT' ? '3200' : symbol === 'SOLUSDT' ? '180' : '62000';
+  const indexPrice = symbol === 'ETHUSDT' ? '3199' : symbol === 'SOLUSDT' ? '179.9' : '61995';
   let data;
   if (p.endsWith('/klines')) data = klines(url.searchParams.get('interval'), Number(url.searchParams.get('limit') || 500), Number(url.searchParams.get('endTime') || now()));
-  else if (p.endsWith('/premiumIndex')) data = { symbol: 'BTCUSDT', markPrice: '62000', indexPrice: '61995', interestRate: '0.0001', lastFundingRate: '0.0001', time: now() };
+  else if (p.endsWith('/premiumIndex')) data = { symbol, markPrice, indexPrice, interestRate: '0.0001', lastFundingRate: '0.0001', time: now() };
   else if (p.endsWith('/fundingRate')) data = Array.from({ length: 60 }, (_, i) => ({ fundingTime: now() - (60 - i) * 28800000, fundingRate: '0.0001' }));
   else if (p.endsWith('/fundingInfo')) data = [];
-  else if (p.endsWith('/openInterest')) data = { symbol: 'BTCUSDT', openInterest: '100000', time: now() };
+  else if (p.endsWith('/openInterest')) data = { symbol, openInterest: '100000', time: now() };
   else if (p.endsWith('/tickers')) data = { retCode: 0, time: now(), result: { list: [
-    { symbol: 'BTCUSDT', fundingRate: '0.0001', fundingIntervalHour: '8', singleOpenInterestValue: '3000000000' }] } };
+    { symbol, fundingRate: '0.0001', fundingIntervalHour: '8', singleOpenInterestValue: '3000000000' }] } };
   else if (p.endsWith('/funding-rate')) data = { code: '0', data: [
-    { instId: 'BTC-USDT-SWAP', fundingRate: '0.0001', fundingTime: now(), nextFundingTime: now() + 28800000, ts: now() - 90000 }] };
-  else if (p.endsWith('/open-interest')) data = { code: '0', data: [{ instId: 'BTC-USDT-SWAP', oiUsd: '2000000000', ts: now() }] };
+    { instId, fundingRate: '0.0001', fundingTime: now(), nextFundingTime: now() + 28800000, ts: now() - 90000 }] };
+  else if (p.endsWith('/open-interest')) data = { code: '0', data: [{ instId, oiUsd: '2000000000', ts: now() }] };
   else if (p.endsWith('/depth')) data = { lastUpdateId: 1, bids: [['61990', '2']], asks: [['62010', '2']] };
-  else if (p.endsWith('/ticker/price')) data = { symbol: 'BTCUSDT', price: '62000' };
+  else if (p.endsWith('/ticker/price')) data = { symbol, price: markPrice };
   else throw new Error('Unmocked GET blocked: ' + url.href);
   return { status: 200, data };
 };
@@ -44,8 +48,12 @@ axios.post = async (url, body) => {
   calls.push({ method: 'POST', url, body });
   if (url === 'https://api.hyperliquid.xyz/info' && body?.type === 'metaAndAssetCtxs') {
     if (process.env.TEST_NETWORK_FAILURE === '1') throw new Error('test upstream unavailable');
-    return { status: 200, data: [{ universe: [{ name: 'BTC' }] },
-      [{ funding: '0.0000125', openInterest: '50000', markPx: '62000' }]] };
+    return { status: 200, data: [{ universe: [{ name: 'BTC' }, { name: 'ETH' }, { name: 'SOL' }] },
+      [
+        { funding: '0.0000125', openInterest: '50000', markPx: '62000' },
+        { funding: '0.0000150', openInterest: '300000', markPx: '3200' },
+        { funding: '0.0000100', openInterest: '4000000', markPx: '180' }
+      ]] };
   }
   throw new Error('External POST blocked by test harness');
 };

@@ -213,6 +213,43 @@ test('即使聚合刚更新，源数据超过时效也立即标记为非实时',
     assert.equal(h.service.getState().status, 'stale');
 });
 
+test('支持切换非BTC币种按对应四平台合约采集并独立存盘', async () => {
+    let now = 1700000000000;
+    const requested = [];
+    const getJson = async (url, body) => {
+        requested.push(url);
+        if (url.includes('premiumIndex')) return { symbol: 'ETHUSDT', markPrice: '3000', lastFundingRate: '0.0001', time: now };
+        if (url.includes('fapi/v1/openInterest')) return { symbol: 'ETHUSDT', openInterest: '100', time: now };
+        if (url.includes('fundingInfo')) return [{ symbol: 'ETHUSDT', fundingIntervalHours: 8 }];
+        if (url.includes('bybit.com/v5/market/tickers')) return { retCode: 0, time: now, result: { list: [
+            { symbol: 'ETHUSDT', fundingRate: '0.0002', fundingIntervalHour: '8', singleOpenInterestValue: '300000' }
+        ] } };
+        if (url.includes('okx.com/api/v5/public/funding-rate')) return { code: '0', data: [
+            { instId: 'ETH-USDT-SWAP', fundingRate: '0.0003', fundingTime: String(now), nextFundingTime: String(now + 8 * HOUR), ts: String(now) }
+        ] };
+        if (url.includes('okx.com/api/v5/public/open-interest')) return { code: '0', data: [
+            { instId: 'ETH-USDT-SWAP', oiUsd: '300000', ts: String(now) }
+        ] };
+        if (url === 'https://api.hyperliquid.xyz/info') {
+            assert.deepEqual(body, { type: 'metaAndAssetCtxs', dex: '' });
+            return [{ universe: [{ name: 'BTC' }, { name: 'ETH' }] },
+                [{ funding: '0.00009', openInterest: '10', markPx: '60000' }, { funding: '0.00005', openInterest: '100', markPx: '3000' }]];
+        }
+        throw new Error(`unexpected url ${url}`);
+    };
+    const service = new WeightedFundingService({ symbol: 'ETH', getJson, now: () => now, storageFile: null });
+    const state = await service.poll();
+    assert.equal(state.symbol, 'ETHUSDT');
+    assert.equal(state.coin, 'ETH');
+    assert.equal(state.fresh, true);
+    assert.ok(requested.some(u => u.includes('symbol=ETHUSDT')));
+    assert.ok(requested.some(u => u.includes('instId=ETH-USDT-SWAP')));
+    // 4家等权 300k USD，rate8h 分别为 0.0001, 0.0002, 0.0003, 0.0004 => 均值 0.00025
+    assert.ok(Math.abs(state.current.rate - 0.00025) < 1e-12);
+    const defaultEth = new WeightedFundingService({ symbol: 'ETH', getJson, now: () => now, fs: { existsSync: () => false } });
+    assert.match(defaultEth.storageFile, /weighted_funding_ETH\.json$/);
+});
+
 test('1H正负费率均值飞书推送与心跳文案准确计算且按东八区显示', () => {
     const base = Date.UTC(2026, 0, 1, 16, 0, 0); // 2026-01-02 00:00:00 东八区
     const bar = (hOffset, close) => ({

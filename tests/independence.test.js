@@ -63,23 +63,36 @@ test('项目移出原仓库后仍能独立启动，页面和核心接口完整',
     const html = await page.text();
     assert.match(html, /<html/i);
     if (manifest.id === 'funding-monitor') {
-      assert.doesNotMatch(html, /sendToAI|aiFeedBtn|aiResultBox/);
+      assert.doesNotMatch(html, /sendToAI|aiFeedBtn|aiResultBox|weightedFeishuBtn|pushWeighted1hToFeishu/);
+      assert.match(html, /symbolSearchInput/);
+      assert.match(html, /symbolDropdown/);
       const script = await fetch(run.url + '/script.js').then(r => r.text());
-      assert.doesNotMatch(script, /ai-analysis|sendToAI|refreshAIResult/);
+      assert.doesNotMatch(script, /ai-analysis|sendToAI|refreshAIResult|pushWeighted1hToFeishu/);
       for (const [route, method] of [
         ['/api/regime/ai-analysis/config', 'GET'],
         ['/api/regime/ai-analysis/signals/1', 'GET'],
         ['/api/regime/ai-analysis/build-from-regime', 'POST'],
+        ['/api/funding/weighted/notify', 'POST'],
       ]) {
         assert.equal((await fetch(run.url + route, { method })).status, 404);
       }
-      const notifyRes = await fetch(run.url + '/api/funding/weighted/notify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}',
-      });
-      assert.equal(notifyRes.status, 503);
-      assert.equal((await notifyRes.json()).ok, false);
+      const symbolsRes = await fetch(run.url + '/api/symbols');
+      assert.equal(symbolsRes.status, 200);
+      const symbolsBody = await symbolsRes.json();
+      assert.equal(symbolsBody.defaultSymbol, 'BTCUSDT');
+      assert.ok(symbolsBody.symbols.some(item => item.symbol === 'ETHUSDT'));
+
+      const ethStatus = await fetch(run.url + '/api/status?symbol=ETHUSDT').then(r => r.json());
+      assert.equal(ethStatus.symbol, 'ETHUSDT');
+      assert.equal(ethStatus.currentPrice, 3200);
+      assert.equal(ethStatus.weightedFunding.symbol, 'ETHUSDT');
+      assert.equal(ethStatus.weightedFunding.fresh, true);
+
+      const ethRegime = await fetch(run.url + '/api/regime/snapshot?tail=1&symbol=ETHUSDT').then(r => r.json());
+      assert.equal(ethRegime.symbol, 'ETHUSDT');
+      assert.ok(ethRegime.latest.atr > 0);
+
+      assert.equal((await fetch(run.url + '/api/status?symbol=../../etc')).status, 400);
     }
     assert.equal((await fetch(run.url + '/' + manifest.page)).status, 200);
     const endpoints = {

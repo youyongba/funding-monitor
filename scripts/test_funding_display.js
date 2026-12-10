@@ -30,7 +30,7 @@ function harness() {
         fetch: async () => { throw new Error('Network disabled in display tests'); }
     };
     const source = fs.readFileSync(path.join(root, 'public/script.js'), 'utf8');
-    vm.runInNewContext(source + '\nmodule.exports = { fmtRateNumber, fmtPct, toTimeSeries, getChartOption, renderRateValue, updateSettledHistoryHint, renderChartIfChanged, weightedNumber, buildWeightedAverageSeries, calcWeightedFundingAverages, fmtUtc8DateTime, fmtUtc8Time, fmtUtc8Axis, getWeightedChartOption, renderWeightedFunding, setWeightedInterval };', sandbox);
+    vm.runInNewContext(source + '\nmodule.exports = { fmtRateNumber, fmtPct, toTimeSeries, getChartOption, renderRateValue, updateSettledHistoryHint, renderChartIfChanged, weightedNumber, buildWeightedAverageSeries, calcWeightedFundingAverages, fmtUtc8DateTime, fmtUtc8Time, fmtUtc8Axis, getWeightedChartOption, renderWeightedFunding, setWeightedInterval, filterSymbolOptions, selectSymbol, normalizeClientSymbol };', sandbox);
     return { ...sandbox.module.exports, elements, instances };
 }
 
@@ -244,4 +244,18 @@ test('加权图表和状态时间均按东八区显示', () => {
     assert.doesNotMatch(tooltip, /\bUTC\b/);
     assert.match(h.elements.get('weightedFundingStatus').textContent, /更新 00:05:09 \(东八区\)/);
     assert.match(h.elements.get('weightedFundingHistoryHint').textContent, /东八区（UTC\+8）/);
+});
+
+test('选币筛选支持按代码、中文名和自定义币种过滤并联动标题与说明', () => {
+    const h = harness();
+    assert.ok(h.filterSymbolOptions('以太').some(item => item.symbol === 'ETHUSDT'));
+    assert.ok(h.filterSymbolOptions('sol').some(item => item.symbol === 'SOLUSDT'));
+    const custom = h.filterSymbolOptions('PEPE');
+    assert.ok(custom.some(item => item.symbol === 'PEPEUSDT' && item.custom === true));
+    assert.equal(h.normalizeClientSymbol('../bad'), null);
+
+    assert.equal(h.selectSymbol('ETH'), true);
+    assert.match(h.elements.get('pageTitle').textContent, /^ETHUSDT 资金费率盯盘/);
+    assert.match(h.elements.get('weightedFundingNote').textContent, /ETH USDT 永续.*ETH USDC 永续/);
+    assert.match(h.elements.get('symbolSearchInput').value, /^ETHUSDT/);
 });
